@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { parseChatLink } from "./chat-links"
+import { KANNA_CHAT_LINK_INSTRUCTIONS, parseChatLink } from "./chat-links"
 
 describe("parseChatLink", () => {
   test("recognizes relative and same-origin chat routes", () => {
@@ -12,4 +12,9 @@ describe("parseChatLink", () => {
       expect(parseChatLink(href, "https://kanna.example")).toBeNull()
     }
   })
+})
+
+test("agents are told the chat link form", () => {
+  expect(KANNA_CHAT_LINK_INSTRUCTIONS).toContain("[Chat title](/chat/<chatId>)")
+  expect(KANNA_CHAT_LINK_INSTRUCTIONS).not.toMatch(/ticket/i)
 })

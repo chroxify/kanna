@@ -205,7 +205,12 @@ export function EmptyStateProjectChats({ projectId, activeChatId, cascadeIn = fa
           <Fragment key={chatGroup.key}>
             <WidgetListLabel>{chatGroup.label}</WidgetListLabel>
             {chatGroup.threads.map((thread) => (
-              <ProjectChatRow key={thread.chatId} thread={thread} nowMs={nowMs} onSelect={openThread} />
+              <ProjectChatRow
+                key={thread.chatId}
+                thread={thread}
+                nowMs={nowMs}
+                onSelect={openThread}
+              />
             ))}
           </Fragment>
         ))

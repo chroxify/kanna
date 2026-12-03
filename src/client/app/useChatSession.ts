@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import type { ChatSnapshot, HydratedTranscriptMessage, ProviderCatalogEntry, TranscriptEntry, TranscriptOutlineEntry } from "../../shared/types"
-import { DEFAULT_TRANSCRIPT_WINDOW_ASSISTANT_MESSAGES, trimTranscriptWindow } from "../../shared/transcript-window"
+import { DEFAULT_TRANSCRIPT_WINDOW_ASSISTANT_MESSAGES } from "../../shared/transcript-window"
 import { useAppDialog } from "../components/ui/app-dialog"
 import { processTranscriptMessages } from "../lib/parseTranscript"
+import { resolveForkBoundary } from "../lib/fork-boundary"
 import { useAppSettingsStore } from "../stores/appSettingsStore"
 import { findSidebarChat, useSidebarChatStatus } from "../stores/sidebarStore"
 import {
   cachedWindowToMessages,
+  canPaintCachedWindow,
   createTranscriptCacheWriter,
+  peekPaintableMemoryWindow,
   readCachedWindow,
   readMemoryCachedWindow,
+  trimCachedWindow,
   type CachedTranscriptWindow,
 } from "./chatTranscriptCache"
 import { canCancelStatus, getLatestToolIds, hasNoTurnStatus, isProcessingStatus } from "./derived"
@@ -20,11 +24,13 @@ import {
   type OptimisticProcessingState,
   type OptimisticUserPrompt,
 } from "./kannaStateHelpers"
+import { visibleCommandError, type ConnectionHealth } from "./connectionHealth"
 import { foldChatSnapshot } from "./snapshotEquality"
 import type { KannaSocket } from "./socket"
 import { useChatCommands } from "./useChatCommands"
 import { useChatReadAnchor } from "./useChatReadAnchor"
 import { useSendMessage } from "./useSendMessage"
+import { useTakeUpNextRun } from "../hooks/useComposer"
 
 const EMPTY_TRANSCRIPT_ENTRIES: TranscriptEntry[] = []
 const EMPTY_OUTLINE: TranscriptOutlineEntry[] = []
@@ -67,9 +73,15 @@ export function useChatSession({ socket, chatId, fallbackProviders }: {
   const navigate = useNavigate()
   const dialog = useAppDialog()
   const [chatSnapshot, setChatSnapshot] = useState<ChatSnapshot | null>(null)
-  const [cachedTranscript, setCachedTranscript] = useState<CachedTranscriptWindow | null>(null)
+  // From memory in the first render, as `useKannaState` does on a switch, so
+  // the chat mounts with its rows and at its reader's place.
+  const [cachedTranscript, setCachedTranscript] = useState<CachedTranscriptWindow | null>(
+    () => peekPaintableMemoryWindow(chatId, transcriptWindowSize()),
+  )
   const [chatReady, setChatReady] = useState(false)
   const [commandError, setCommandError] = useState<string | null>(null)
+  const [connectionHealth, setConnectionHealth] = useState<ConnectionHealth>("connecting")
+  useEffect(() => socket.onHealth(setConnectionHealth), [socket])
   const [optimisticUserPrompts, setOptimisticUserPrompts] = useState<OptimisticUserPrompt[]>([])
   const [optimisticProcessing, setOptimisticProcessing] = useState<OptimisticProcessingState | null>(null)
   const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState(false)
@@ -107,14 +119,14 @@ export function useChatSession({ socket, chatId, fallbackProviders }: {
     function subscribeToChat(cached: CachedTranscriptWindow | null) {
       if (cancelled || subscribed) return
       subscribed = true
-      const trimmed = cached ? trimTranscriptWindow(cachedWindowToMessages(cached), transcriptWindowSize()) : null
-      const lastEntryId = trimmed?.messages[trimmed.messages.length - 1]?._id
+      const trimmed = cached ? trimCachedWindow(cached, transcriptWindowSize()) : null
+      const lastEntryId = trimmed?.entries[trimmed.entries.length - 1]?._id
       const span = trimmed && lastEntryId
-        ? { start: trimmed.startIndex, end: trimmed.startIndex + trimmed.messages.length, endEntryId: lastEntryId }
+        ? { start: trimmed.startIndex, end: trimmed.startIndex + trimmed.entries.length, endEntryId: lastEntryId }
         : null
       if (trimmed && span) {
-        base = trimmed
-        setCachedTranscript({ ...cached!, entries: trimmed.messages, startIndex: trimmed.startIndex })
+        base = cachedWindowToMessages(trimmed)
+        setCachedTranscript(canPaintCachedWindow(trimmed) ? trimmed : null)
       }
       unsubscribe = socket.subscribe<ChatSnapshot | null>(
         { type: "chat", chatId, ...(span ? { cachedSpan: span } : {}) },
@@ -148,8 +160,8 @@ export function useChatSession({ socket, chatId, fallbackProviders }: {
           return
         }
         if (receivedSnapshot || !cached) return
-        const trimmed = trimTranscriptWindow(cachedWindowToMessages(cached), transcriptWindowSize())
-        setCachedTranscript({ ...cached, entries: trimmed.messages, startIndex: trimmed.startIndex })
+        const trimmed = trimCachedWindow(cached, transcriptWindowSize())
+        if (canPaintCachedWindow(trimmed)) setCachedTranscript(trimmed)
       })
     }
 
@@ -193,6 +205,11 @@ export function useChatSession({ socket, chatId, fallbackProviders }: {
   const latestToolIds = useMemo(() => getLatestToolIds(messages), [messages])
 
   const runtime = snapshot?.runtime ?? null
+  useTakeUpNextRun(runtime)
+  const forkBoundary = useMemo(
+    () => (snapshot ? resolveForkBoundary(snapshot.runtime.forkedFrom, snapshot.messages, snapshot.startIndex, messages) : null),
+    [snapshot, messages],
+  )
   const optimisticRuntimeStatus = optimisticProcessing && (!runtime || hasNoTurnStatus(runtime.status)) ? "starting" : null
   // Until the chat's own snapshot lands, the sidebar's word for it.
   const sidebarStatus = useSidebarChatStatus(chatId)
@@ -297,11 +314,13 @@ export function useChatSession({ socket, chatId, fallbackProviders }: {
     isProcessing,
     canCancel: canCancelStatus(runtimeStatus ?? undefined),
     isDraining: runtime?.isDraining ?? false,
-    commandError,
+    commandError: visibleCommandError(commandError, connectionHealth),
     readAnchorState,
     reportReadAnchor,
-    hasOlderMessages: (snapshot?.startIndex ?? 0) > 0,
+    hasOlderMessages: (snapshot?.startIndex ?? (cachedTranscript?.chatId === chatId ? cachedTranscript.startIndex : 0)) > 0,
     transcriptOutline: snapshot?.outline ?? EMPTY_OUTLINE,
+    turnFolds: snapshot?.turnFolds,
+    forkBoundary,
     loadOlderMessages,
     isLoadingOlderMessages,
     handleSend,

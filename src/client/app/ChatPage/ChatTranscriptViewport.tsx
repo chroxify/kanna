@@ -10,11 +10,12 @@ import {
 import { ArrowDown, Flower, Upload } from "lucide-react"
 import { DrainingIndicator } from "../../components/messages/DrainingIndicator"
 import { QueuedUserMessage } from "../../components/messages/QueuedUserMessage"
-import { delegationsFor, noteDelegation } from "../../components/messages/SourcedMessage"
+import { QueuePausedNotice } from "../../components/messages/QueuePausedNotice"
 import { messageNamingParent, ParentChatLink } from "../../components/messages/ParentChatLink"
+import type { ForkBoundary } from "../../lib/fork-boundary"
 import { ReplyQuoteProjectContext } from "../../components/messages/ChatToolMessage"
+import { TRANSCRIPT_ROW_CLASS } from "../../components/messages/transcript-row"
 import { useParentChatId, useProjectIdForChat } from "../../stores/sidebarStore"
-import type { ChatToolCall } from "../../components/messages/ChatToolMessage"
 import { OpenLocalLinkProvider, type OpenLocalLinkTarget } from "../../components/messages/shared"
 import { ProcessingMessage } from "../../components/messages/ProcessingMessage"
 import { ContextMenu, ContextMenuTrigger } from "../../components/ui/context-menu"
@@ -40,6 +41,7 @@ import {
   isOptimisticMessageId,
   resolveJumpTarget,
   resolveRestoreTarget,
+  sameScrollTarget,
   shouldPinForNewPrompt,
   type LatestUserPrompt,
   type TranscriptJumpRequest,
@@ -55,7 +57,9 @@ import {
   EMPTY_STATE_TEXT,
 } from "./utils"
 import type { EditorOpenSettings, EditorPreset, OpenExternalAction, TerminalPreset } from "../../../shared/protocol"
-import type { TranscriptOutlineEntry } from "../../../shared/types"
+import type { ChatTurnFolds, TranscriptOutlineEntry, WaitingOn } from "../../../shared/types"
+import { setTurnFoldPreference, turnFoldPreferenceKey, useTurnFoldPreferences } from "../../lib/turn-fold-state"
+import { applyTurnFolds, foldHeaderRowId, indexTurnFolds, settleScrollTarget, turnJustFolded } from "../turnFolds"
 /**
  * How close to the bottom counts as "at the end", as a fraction of viewport
  * height.
@@ -137,7 +141,7 @@ function rowLightsItself(row: ResolvedTranscriptRow): boolean {
 
 type TranscriptRowItemProps = Pick<
   ComponentProps<typeof KannaTranscriptRow>,
-  "row" | "toolGroupExpanded" | "onToolGroupExpandedChange" | "onAskUserQuestionSubmit" | "onExitPlanModeConfirm"
+  "row" | "toolGroupExpanded" | "onToolGroupExpandedChange" | "onTurnFoldToggle" | "onAskUserQuestionSubmit" | "onExitPlanModeConfirm"
 > & { flashBox: boolean; flashRow: boolean }
 
 /**
@@ -159,6 +163,7 @@ const TranscriptRowItem = memo(function TranscriptRowItem({
   flashRow,
   toolGroupExpanded,
   onToolGroupExpandedChange,
+  onTurnFoldToggle,
   onAskUserQuestionSubmit,
   onExitPlanModeConfirm,
 }: TranscriptRowItemProps) {
@@ -180,7 +185,7 @@ const TranscriptRowItem = memo(function TranscriptRowItem({
           padding to keep the text column itself at 800px. */}
       <div
         className={cn(
-          "mx-auto mb-1 w-full max-w-[816px] rounded-xl p-2",
+          TRANSCRIPT_ROW_CLASS,
           flashBox && "kanna-jump-flash",
         )}
         data-transcript-row-id={row.id}
@@ -190,6 +195,7 @@ const TranscriptRowItem = memo(function TranscriptRowItem({
           flash={flashRow}
           toolGroupExpanded={toolGroupExpanded}
           onToolGroupExpandedChange={onToolGroupExpandedChange}
+          onTurnFoldToggle={onTurnFoldToggle}
           onAskUserQuestionSubmit={onAskUserQuestionSubmit}
           onExitPlanModeConfirm={onExitPlanModeConfirm}
         />
@@ -241,7 +247,7 @@ function measureReadAnchorLayout(
 }
 
 /** No stored anchor — pin the latest user prompt. Used by the export viewer too. */
-const DEFAULT_READ_ANCHOR_STATE: ChatReadAnchorState = { resolved: true, anchor: null }
+const DEFAULT_READ_ANCHOR_STATE: ChatReadAnchorState = { resolved: true, anchor: null, confirmed: true }
 
 /** What ChatPage drives the transcript with, in place of a list ref. */
 export interface TranscriptScrollHandle {
@@ -258,6 +264,10 @@ interface ChatTranscriptViewportProps {
   latestToolIds: KannaState["latestToolIds"]
   isProcessing: boolean
   runtimeStatus: string | null
+  /** What the chat is waiting on, while that is its status. */
+  waitingOn?: WaitingOn
+  /** A stop is holding the queue. See `ChatRuntime.queuePaused`. */
+  queuePaused?: boolean
   isDraining: boolean
   commandError: string | null
   onStopDraining: () => void
@@ -306,6 +316,14 @@ interface ChatTranscriptViewportProps {
    */
   hasOlderMessages?: boolean
   transcriptOutline?: TranscriptOutlineEntry[]
+  /** On a fork whose copied history is loaded: where the "Forked from" line goes. */
+  forkBoundary?: ForkBoundary | null
+  /**
+   * The finished turns that fold behind a "Worked for" header, as the server
+   * decided them (`ChatSnapshot.turnFolds`). Absent, from a server that does
+   * not fold or in the export viewer, the transcript is drawn whole.
+   */
+  turnFolds?: ChatTurnFolds
   onLoadOlderMessages?: (options?: { untilMessageId?: string; all?: boolean }) => Promise<void>
   isLoadingOlderMessages?: boolean
   /**
@@ -468,6 +486,8 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
   latestToolIds,
   isProcessing,
   runtimeStatus,
+  waitingOn,
+  queuePaused,
   isDraining,
   commandError,
   onStopDraining,
@@ -498,6 +518,8 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
   onJumpRequestHandled,
   hasOlderMessages = false,
   transcriptOutline,
+  forkBoundary = null,
+  turnFolds,
   onLoadOlderMessages,
   isLoadingOlderMessages = false,
   scrollbarGutterHostRef,
@@ -526,17 +548,19 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     isLoading: isProcessing,
     localPath: localPath ?? undefined,
     latestToolIds,
-  }), [isProcessing, latestToolIds, localPath, messages])
-  const resolvedRows = useStableResolvedRows(rawRows)
+    forkBoundary,
+  }), [forkBoundary, isProcessing, latestToolIds, localPath, messages])
 
-  // The calls a queued report answers, for the quote in its bubble. The queue
-  // comes after everything loaded, so the newest call to each chat is the one.
-  const queuedDelegations = useMemo(() => {
-    if (!queuedMessages.some((message) => message.source?.kind === "report")) return null
-    const latest = new Map<string, ChatToolCall>()
-    for (const message of messages) noteDelegation(latest, message)
-    return latest
-  }, [messages, queuedMessages])
+  const foldIndex = useMemo(() => indexTurnFolds(messages, turnFolds), [messages, turnFolds])
+  const foldPreferences = useTurnFoldPreferences()
+  // Closed unless the reader opened it. Nothing else opens a fold.
+  const isFoldOpen = useCallback((foldId: string) => (
+    activeChatId ? foldPreferences[turnFoldPreferenceKey(activeChatId, foldId)]?.[0] === 1 : false
+  ), [activeChatId, foldPreferences])
+  const isFoldOpenRef = useRef(isFoldOpen)
+  isFoldOpenRef.current = isFoldOpen
+  const foldedRows = useMemo(() => applyTurnFolds(rawRows, foldIndex, isFoldOpen), [foldIndex, isFoldOpen, rawRows])
+  const resolvedRows = useStableResolvedRows(foldedRows)
 
   useEffect(() => {
     setToolGroupExpanded({})
@@ -547,7 +571,20 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     return () => { listRef.current = null }
   }, [listRef, scrollToEnd])
 
-  const rowIndexByMessageId = useMemo(() => buildRowIndexByMessageId(resolvedRows), [resolvedRows])
+  // A message a closed fold hides is found at its fold's header: a stored
+  // read position or a jump inside a closed fold lands there, and the fold
+  // stays closed.
+  const rowIndexByMessageId = useMemo(() => {
+    const map = buildRowIndexByMessageId(resolvedRows)
+    if (foldIndex.foldIdByHiddenMessageId.size === 0) return map
+    const headerIndex = new Map<string, number>()
+    resolvedRows.forEach((row, index) => { if (row.kind === "fold-header") headerIndex.set(row.foldId, index) })
+    for (const [messageId, foldId] of foldIndex.foldIdByHiddenMessageId) {
+      const index = headerIndex.get(foldId)
+      if (!map.has(messageId) && index !== undefined) map.set(messageId, index)
+    }
+    return map
+  }, [foldIndex, resolvedRows])
   const loadedTurns = useMemo(() => buildTranscriptTurns(resolvedRows), [resolvedRows])
   // Turns before the window come from the outline. They have no rows, so
   // they carry no reply or count; they exist so the map reaches the start
@@ -612,10 +649,16 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
    */
   const hasUserScrolledRef = useRef(false)
   const pendingPinRef = useRef<{ rowId: string; offsetFromMessage: number; until: number } | null>(null)
-
-  useEffect(() => {
-    pendingPinRef.current = null
-  }, [activeChatId])
+  /**
+   * Until when a landing at the end is held there, as a pin is held on its
+   * row. The scroller follows the end by itself, but a frame behind: it
+   * hears of a change in height and scrolls on the next frame. Rows that
+   * settle right after they mount (a folded prompt gaining its Show more)
+   * left a chat opened at its end a few pixels short of it for that frame.
+   */
+  const pendingEndUntilRef = useRef<number | null>(null)
+  /** The row last reported as the read position, to measure once more on the way out. */
+  const lastReportedRowRef = useRef<{ messageId: string; rowId: string } | null>(null)
 
   /**
    * Put a row at the top of the viewport, re-issuing until it stays there.
@@ -637,13 +680,21 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
   }, [headerOffsetPx, scrollToEnd, scrollToMessage])
 
   /**
-   * Nudge an in-flight pin back onto its row after the layout moves under it.
+   * Nudge an in-flight pin back onto its row after the layout moves under it,
+   * or a landing at the end back to the end.
    *
    * Gives up on a deadline, once the row is where it should be, or the moment
    * the reader scrolls — a correction that fought a deliberate scroll would be
    * far worse than one that lands a little short.
    */
   const correctPendingPin = useCallback(() => {
+    const endUntil = pendingEndUntilRef.current
+    if (endUntil !== null) {
+      const viewport = viewportRef.current
+      if (hasUserScrolledRef.current || Date.now() > endUntil) pendingEndUntilRef.current = null
+      else if (viewport && viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop > PIN_TOLERANCE_PX) scrollToEnd()
+      return
+    }
     const pending = pendingPinRef.current
     if (!pending) return
     if (hasUserScrolledRef.current || Date.now() > pending.until) {
@@ -670,15 +721,20 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
       return
     }
     scrollToMessage(pending.rowId, { align: "start", scrollMargin: intended })
-  }, [headerOffsetPx, scrollToMessage])
+  }, [headerOffsetPx, scrollToEnd, scrollToMessage])
 
   const applyScrollTarget = useCallback((target: TranscriptScrollTarget) => {
     if (target.kind === "end") {
+      // A pin still settling would pull the reader back to its row at the
+      // next change in height.
+      pendingPinRef.current = null
+      pendingEndUntilRef.current = Date.now() + PIN_SETTLE_MS
       onIsAtEndChange(true)
       scrollToEnd()
       return
     }
 
+    pendingEndUntilRef.current = null
     // Written synchronously (it sets a ref in ChatPage) so the parent's
     // auto-follow effect bails on this same commit instead of yanking us to
     // the bottom — child effects flush before parent effects.
@@ -758,14 +814,38 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     if (!jumpRequest || handledJumpRequestIdRef.current === jumpRequest.requestId) return null
     handledJumpRequestIdRef.current = jumpRequest.requestId
     onJumpRequestHandled?.(jumpRequest.requestId)
-    const target = resolveJumpTarget(resolvedRows, jumpRequest.target)
+    let target = resolveJumpTarget(resolvedRows, jumpRequest.target)
+    const toolTarget = jumpRequest.target
+    if (!target && typeof toolTarget !== "string") {
+      // A call a closed fold hides: land on the fold's header.
+      const message = messages.find((candidate) => candidate.kind === "tool" && candidate.toolId === toolTarget.toolId)
+      const foldId = message ? foldIndex.foldIdByHiddenMessageId.get(message.id) : undefined
+      if (foldId) target = { kind: "pin", rowId: foldHeaderRowId(foldId) }
+    }
     return target?.kind === "pin" ? prepareJumpToRow(target.rowId) : target
-  }, [jumpRequest, onJumpRequestHandled, prepareJumpToRow, resolvedRows])
+  }, [foldIndex, jumpRequest, messages, onJumpRequestHandled, prepareJumpToRow, resolvedRows])
+
+  /**
+   * Where the open landed, the jump that sent it there if one did, and
+   * whether the server had confirmed the chat by then (see
+   * `ChatReadAnchorState.confirmed`).
+   */
+  const restoredFromRef = useRef<{
+    target: TranscriptScrollTarget
+    jump: TranscriptJumpRequest["target"] | null
+    confirmed: boolean
+  } | null>(null)
 
   // Restore once per chat open: wait until rows exist *and* the stored anchor
   // has resolved, otherwise we'd land on the fallback and visibly jump when the
   // anchor arrives a moment later.
-  useEffect(() => {
+  //
+  // A layout effect, so the position is set in the commit that mounts the
+  // rows and the browser's first paint of the chat is already there. As a
+  // passive effect it ran after that paint. The scroller had put the list at
+  // its end by then (its default for a list that gains its first rows), so
+  // every open with a stored position drew the end and then jumped.
+  useLayoutEffect(() => {
     if (!activeChatId) {
       // Leaving the chat surface arms the next open to restore again. Without
       // this the ref still names the chat just left, so returning to that same
@@ -773,13 +853,56 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
       // up the map. Navigating to a *different* chat happened to work, which
       // is why this only showed up on away-and-back.
       restoredChatIdRef.current = null
+      pendingPinRef.current = null
+      pendingEndUntilRef.current = null
+      onIsAtEndChange(true)
       return
     }
-    if (restoredChatIdRef.current === activeChatId) return
-    if (resolvedRows.length === 0 || !readAnchorState.resolved) return
+    if (resolvedRows.length === 0 || !readAnchorState.resolved) {
+      // Nothing to scroll yet. The page's scroll-to-bottom button still
+      // stands as the last chat left it, and this is what clears it.
+      if (restoredChatIdRef.current !== activeChatId) onIsAtEndChange(true)
+      return
+    }
+    const restoreTarget = () => resolveRestoreTarget(
+      resolvedRows,
+      readAnchorState.anchor,
+      rowIndexByMessageId,
+      measureTranscriptColumnWidth(viewportRef.current),
+    )
+
+    if (restoredChatIdRef.current === activeChatId) {
+      // The chat opened from what this browser had: its copy of the position
+      // and a cached transcript. The server has now answered. Nearly always
+      // it agrees and nothing moves. It does not when another device moved
+      // the position, or when the chat went on while this browser was not
+      // following it, so "the last reply" is now a later one. Land again
+      // then, unless the reader has scrolled since.
+      const restoredFrom = restoredFromRef.current
+      if (!restoredFrom || restoredFrom.confirmed || !readAnchorState.confirmed) return
+      restoredFrom.confirmed = true
+      // Prompts the server's answer brought were sent before this open. The
+      // effect that follows a new prompt to the end must not take them for
+      // one the reader just sent.
+      latestPromptRef.current = getLatestUserPrompt(resolvedRows)
+      if (hasUserScrolledRef.current) return
+      if (restoredFrom.jump) {
+        // By row alone: the lead-in above it is measured afresh each time.
+        const next = resolveJumpTarget(resolvedRows, restoredFrom.jump)
+        const landedRowId = restoredFrom.target.kind === "pin" ? restoredFrom.target.rowId : null
+        if (next?.kind !== "pin" || next.rowId === landedRowId) return
+        applyScrollTarget(prepareJumpToRow(next.rowId))
+        return
+      }
+      const next = restoreTarget()
+      if (!sameScrollTarget(next, restoredFrom.target)) applyScrollTarget(next)
+      return
+    }
 
     restoredChatIdRef.current = activeChatId
     hasUserScrolledRef.current = false
+    pendingPinRef.current = null
+    pendingEndUntilRef.current = null
     latestPromptRef.current = getLatestUserPrompt(resolvedRows)
     // A jump outranks the stored position — you asked for this message by
     // name. Resolved here rather than in a second effect so the open scrolls
@@ -787,13 +910,12 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     // visibly slide off it. `hasUserScrolledRef` stays false so the pin's
     // settle loop still corrects as rows measure in; the read anchor catches
     // up from wherever the jump leaves us.
-    applyScrollTarget(consumeJumpTarget() ?? resolveRestoreTarget(
-      resolvedRows,
-      readAnchorState.anchor,
-      rowIndexByMessageId,
-      measureTranscriptColumnWidth(viewportRef.current),
-    ))
-  }, [activeChatId, applyScrollTarget, consumeJumpTarget, readAnchorState, resolvedRows, rowIndexByMessageId])
+    const jump = jumpRequest?.target ?? null
+    const jumpTarget = consumeJumpTarget()
+    const target = jumpTarget ?? restoreTarget()
+    restoredFromRef.current = { target, jump: jumpTarget ? jump : null, confirmed: readAnchorState.confirmed }
+    applyScrollTarget(target)
+  }, [activeChatId, applyScrollTarget, consumeJumpTarget, jumpRequest, onIsAtEndChange, prepareJumpToRow, readAnchorState, resolvedRows, rowIndexByMessageId])
 
   // A jump into the chat that is *already* open — the restore effect above has
   // already run for it, so nothing else would move the viewport. Deliberate in
@@ -821,6 +943,89 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     if (!shouldPinForNewPrompt(previousPrompt, nextPrompt) || nextPrompt === null) return
     applyScrollTarget({ kind: "end" })
   }, [activeChatId, applyScrollTarget, resolvedRows])
+
+  /**
+   * Where a fold's header sat when it was clicked, to put it back there once
+   * the rows below it have come or gone. Without this the browser's own
+   * scroll anchoring (Chromium's; Safari has none) can keep a row below the
+   * header still instead, and the header the reader just clicked jumps away
+   * from under the pointer.
+   */
+  const foldHoldRef = useRef<{ rowId: string; top: number } | null>(null)
+
+  const handleTurnFoldToggle = useCallback((foldId: string, rowId: string) => {
+    const viewport = viewportRef.current
+    const row = viewport?.querySelector(`[data-message-id="${CSS.escape(rowId)}"]`)
+    if (viewport && row) {
+      foldHoldRef.current = { rowId, top: row.getBoundingClientRect().top - viewport.getBoundingClientRect().top }
+    }
+    hasUserScrolledRef.current = true
+    const open = isFoldOpenRef.current(foldId)
+    if (activeChatId) setTurnFoldPreference(activeChatId, foldId, !open)
+  }, [activeChatId])
+
+  useLayoutEffect(() => {
+    const hold = foldHoldRef.current
+    if (!hold) return
+    foldHoldRef.current = null
+    // A pin, so the scroller treats it as a jump and stops following the end:
+    // opening the last turn at the bottom of the chat would otherwise be
+    // followed straight down past its header.
+    applyScrollTarget({ kind: "pin", rowId: hold.rowId, offsetFromMessage: headerOffsetPx - hold.top })
+  }, [applyScrollTarget, headerOffsetPx, resolvedRows])
+
+  /**
+   * The newest text row as it stood after the last commit: where it sat in
+   * the content, and the scroll position then. When a turn settles, its
+   * work folds away above that text, its reply; this is how far down the
+   * reply was, so it can be put back where the reader saw it.
+   */
+  const latestTextRef = useRef<{ rowId: string; contentTop: number } | null>(null)
+  const lastScrollTopRef = useRef(0)
+  const isAtEndRef = useRef(true)
+  /** The turn in progress as the last commit had it, by chat. */
+  const runningTurnRef = useRef<{ chatId: string | null; id?: string }>({ chatId: activeChatId })
+
+  // A turn that just ended folds closed at once. A reader at the end stays
+  // at the end; anyone else keeps the reply where it was on screen while the
+  // rows above it go. Safari has no scroll anchoring to do that for us, and
+  // Chromium's could pick a row that is about to vanish.
+  useLayoutEffect(() => {
+    const previous = runningTurnRef.current
+    runningTurnRef.current = { chatId: activeChatId, id: turnFolds?.runningTurnId }
+    if (previous.chatId !== activeChatId || !turnJustFolded(previous.id, turnFolds)) return
+    const target = settleScrollTarget({
+      atEnd: isAtEndRef.current,
+      text: latestTextRef.current,
+      scrollTop: lastScrollTopRef.current,
+      rowIds: new Set(resolvedRows.map((row) => row.id)),
+      headerOffsetPx,
+    })
+    if (target) applyScrollTarget(target)
+  }, [activeChatId, applyScrollTarget, headerOffsetPx, resolvedRows, turnFolds])
+
+  // After the settle above has read it: where the newest text row is now.
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current
+    let rowId: string | null = null
+    for (let index = resolvedRows.length - 1; index >= 0; index -= 1) {
+      const row = resolvedRows[index]!
+      if (row.kind === "single" && row.message.kind === "assistant_text") {
+        rowId = row.id
+        break
+      }
+    }
+    const element = rowId ? viewport?.querySelector(`[data-message-id="${CSS.escape(rowId)}"]`) : null
+    if (!viewport || !rowId || !element) {
+      latestTextRef.current = null
+      return
+    }
+    lastScrollTopRef.current = viewport.scrollTop
+    latestTextRef.current = {
+      rowId,
+      contentTop: element.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop,
+    }
+  }, [resolvedRows])
 
   const handleToolGroupExpandedChange = useCallback((groupId: string, next: boolean) => {
     setToolGroupExpanded((current) => (
@@ -861,10 +1066,37 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     // Optimistic ids are client-local and will not resolve on another device.
     if (!messageId || isOptimisticMessageId(messageId)) return
 
+    lastReportedRowRef.current = { messageId, rowId: row.id }
     // Deferred: the hook writes at most once per interval, and the measure is
     // a forced layout the scroll path does not need to pay on every event.
     onReportReadAnchor(messageId, isAtEnd, () => measureReadAnchorLayout(viewportRef.current, row.id, headerOffsetPx))
   }, [headerOffsetPx, onReportReadAnchor])
+
+  // Read by the cleanup below, which runs once and must see the last of each.
+  const onReportReadAnchorRef = useRef(onReportReadAnchor)
+  onReportReadAnchorRef.current = onReportReadAnchor
+  const headerOffsetPxRef = useRef(headerOffsetPx)
+  headerOffsetPxRef.current = headerOffsetPx
+
+  // The reader's position, measured one last time while the transcript is
+  // still in the document.
+  //
+  // The deferred measure above runs when the throttled write goes out. The
+  // write still pending as a chat is left goes out from an effect cleanup,
+  // after the transcript is gone: there was nothing to measure, so it kept
+  // the message and dropped how far into it the reader was. A chat left
+  // within a second and a half of scrolling came back at the top of that
+  // message, which in a long answer is screens away. A layout effect's
+  // cleanup runs before React removes the rows.
+  useLayoutEffect(() => () => {
+    const reported = lastReportedRowRef.current
+    const viewport = viewportRef.current
+    if (!reported || !viewport || !hasUserScrolledRef.current) return
+    const layout = measureReadAnchorLayout(viewport, reported.rowId, headerOffsetPxRef.current)
+    if (!layout) return
+    const distanceFromEnd = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop
+    onReportReadAnchorRef.current?.(reported.messageId, distanceFromEnd <= AT_END_THRESHOLD_PX, layout)
+  }, [])
 
   /**
    * The first loaded row and where it sat when older rows were asked for.
@@ -929,6 +1161,8 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     if (!scrollNode) return
     const distanceFromEnd = scrollNode.scrollHeight - scrollNode.clientHeight - scrollNode.scrollTop
     const isAtEnd = distanceFromEnd <= AT_END_THRESHOLD_PX
+    isAtEndRef.current = isAtEnd
+    lastScrollTopRef.current = scrollNode.scrollTop
     onIsAtEndChange(isAtEnd)
     reportTopVisibleMessage(isAtEnd)
     setTranscriptOverflows(scrollNode.scrollHeight - scrollNode.clientHeight > OVERFLOW_EPSILON_PX)
@@ -957,14 +1191,10 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     sizeObserver.observe(scrollNode)
     syncSize()
 
-    // The content grows as offscreen rows render for the first time, which is
-    // what pulls a fresh pin off its target. Watching it is how the correction
-    // knows to re-aim.
+    // A change in the content's height changes how far the reader is from
+    // the end, and whether there is anything to scroll, without a scroll.
     const content = scrollNode.querySelector('[data-slot="message-scroller-content"]')
-    const contentObserver = new ResizeObserver(() => {
-      handleScroll()
-      correctPendingPin()
-    })
+    const contentObserver = new ResizeObserver(handleScroll)
     if (content) contentObserver.observe(content)
 
     scrollNode.addEventListener("scroll", handleScroll, { passive: true })
@@ -980,7 +1210,29 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
         scrollNode.removeEventListener(eventName, markUserScrolled)
       }
     }
-  }, [activeChatId, correctPendingPin, handleScroll])
+  }, [activeChatId, handleScroll])
+
+  // Keeps a pin on its row while the content settles under it.
+  //
+  // Rows above the target change height after they are laid out: a folded
+  // prompt gains its Show more, an image decodes, a visualization frame
+  // reports its height. Each one moves the target, and a ResizeObserver hears
+  // of it after layout and before paint, so re-aiming here is never seen.
+  //
+  // Observed from a layout effect so it is in place before the first paint.
+  // From a passive effect it began a frame late, and whatever had settled in
+  // between showed as a jump on the second frame. It also covers the
+  // scroller's own move: when rows land in a list that mounted empty (a chat
+  // with nothing cached, drawn when the server answers), the scroller sends
+  // the list to its end from a mutation observer, which runs after the
+  // restore above and would otherwise be what the first paint shows.
+  useLayoutEffect(() => {
+    const content = viewportRef.current?.querySelector('[data-slot="message-scroller-content"]')
+    if (!content) return
+    const observer = new ResizeObserver(correctPendingPin)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [correctPendingPin])
 
   // The button lives outside the scroll node, so it never trips the input
   // listeners — but jumping to the bottom is an explicit read-position choice.
@@ -1089,6 +1341,8 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
     [hasOlderMessages, messages, parentChatId],
   )
 
+  const workingSince = runtimeStatus === "running" ? turnFolds?.workingSince ?? null : null
+
   const listHeader = (
     <div style={{ paddingTop: `${headerOffsetPx}px` }}>
       {parentChatId && showsParentLink ? (
@@ -1130,13 +1384,16 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
           it is not processing. It is not finished either, and this line is
           what says so here. A draining stream says it with its own, below. */}
       {isProcessing || (runtimeStatus === "waiting_on_subagent" && !isDraining)
-        ? <ProcessingMessage status={runtimeStatus ?? undefined} />
+        ? <ProcessingMessage status={runtimeStatus ?? undefined} waitingOn={waitingOn} workingSince={workingSince} />
         : null}
-      {queuedMessages.map((message) => (
+      {queuePaused && queuedMessages.length > 0 ? (
+        <QueuePausedNotice onResume={() => onSteerQueuedMessage(queuedMessages[0]!.id)} />
+      ) : null}
+      {queuedMessages.map((message, index) => (
         <QueuedUserMessage
           key={message.id}
           message={message}
-          delegations={queuedDelegations ? delegationsFor(queuedDelegations, message.source) : undefined}
+          first={index === 0}
           onRemove={() => onRemoveQueuedMessage(message.id)}
           onSendNow={() => onSteerQueuedMessage(message.id)}
         />
@@ -1173,6 +1430,7 @@ const TranscriptScrollerBody = memo(function TranscriptScrollerBody({
                   flashRow={flashRowId === row.id && rowLightsItself(row)}
                   toolGroupExpanded={row.kind === "tool-group" ? (toolGroupExpanded[row.id] ?? false) : undefined}
                   onToolGroupExpandedChange={handleToolGroupExpandedChange}
+                  onTurnFoldToggle={handleTurnFoldToggle}
                   onAskUserQuestionSubmit={onAskUserQuestionSubmit}
                   onExitPlanModeConfirm={onExitPlanModeConfirm}
                 />
