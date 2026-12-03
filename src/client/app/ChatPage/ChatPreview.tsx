@@ -12,7 +12,9 @@ import {
 } from "../../components/chat-ui/chat-reference"
 import { renderChatStatusDot } from "../../components/chat-ui/ThreadRowContent"
 import { scheduleEditPrompt } from "../../components/chat-ui/widgets/SchedulesWidget"
-import { TranscriptRenderOptionsProvider } from "../../components/messages/render-context"
+import { TranscriptRenderOptionsProvider, type SubmitSecrets } from "../../components/messages/render-context"
+import type { RequestSecretsToolResult, SecretsListResult } from "../../../shared/secrets"
+import { loadSecretBackend } from "../../lib/secret-storage"
 import { ToolPayloadProvider } from "../../components/messages/tool-payload-context"
 import { useViewerMotion, ViewerIconButton, ViewerSurface } from "../../components/viewer/ViewerSurface"
 import { deriveLatestContextWindowSnapshot } from "../../lib/contextWindow"
@@ -33,7 +35,7 @@ import { createToolPayloadStore } from "./toolPayloadStore"
 import type { TranscriptJumpRequest } from "./transcriptScrollAnchors"
 import { useTranscriptPaddingBottom } from "./useTranscriptPaddingBottom"
 import { hasFileDragTypes, sameContextWindowSnapshot } from "./utils"
-import { usePublishTicketBoard } from "../../stores/ticketBoardStore"
+import { countCascadingSubchats } from "../../../shared/stop-turn"
 
 type ChatViewerItem = Extract<ViewerItem, { kind: "chat" }>
 
@@ -126,18 +128,17 @@ export const ChatPreview = memo(function ChatPreview({ item, context, onClose }:
   } : null), [openChat, pageActions])
 
   // What Back goes to, which the pane's levels say (`viewerLevelBelow`): the
-  // chat this one was stepped to from, the delegator's board or ticket it
-  // was picked from, or the board under everything in a delegator's pane.
+  // chat this one was stepped to from, the delegator's pane it was picked
+  // from, or that pane under everything on a delegator's page.
   // Nothing, for a chat opened from an ordinary chat's transcript, which has
   // only a Close.
   const floor = useViewerStore((store) => store.floor)
-  const pageChatKey = useViewerStore((store) => store.chatKey)
-  const below = viewerLevelBelow({ item }, floor, pageChatKey || null)
+  const below = viewerLevelBelow({ item }, floor)
   const backLabel = below === "closed"
     ? null
     : below.item.kind === "chat"
       ? (backThread ? `Back to ${backThread.title}` : "Back")
-      : below.item.kind === "ticket" ? "Back to ticket" : "Back to tickets"
+      : "Back to delegated chats"
   const handleBack = useViewerStore((store) => store.stepBack)
   const handleOpenInTab = useCallback(() => openChat(chatId, { target: "tab" }), [chatId, openChat])
 
@@ -193,8 +194,6 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
 }) {
   const { socket } = context
   const session = useChatSession({ socket, chatId, fallbackProviders: context.fallbackProviders })
-  // A delegator previewed here has its tickets in its transcript too.
-  usePublishTicketBoard(session.chatSnapshot)
   const projectId = session.runtime?.projectId ?? sidebarProjectId
   const projectPath = session.runtime?.localPath ?? sidebarProjectPath
   const projectRepoLabel = useNavbarRepoLabel(projectId, projectPath ?? undefined)
@@ -252,7 +251,15 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
     async (entryId: string) => await socket.command<string | null>({ type: "chat.getEntryDebugRaw", chatId, entryId }),
     [chatId, socket],
   )
-  const transcriptRenderOptions = useMemo(() => ({ loadEntryDebugRaw }), [loadEntryDebugRaw])
+  const submitSecrets = useCallback<SubmitSecrets>(
+    async (toolUseId, answer) => await socket.command<RequestSecretsToolResult>({ type: "secrets.submit", chatId, toolUseId, ...answer }),
+    [chatId, socket],
+  )
+  const loadBackend = useCallback(() => loadSecretBackend(socket, (command) => socket.command<SecretsListResult>(command)), [socket])
+  const transcriptRenderOptions = useMemo(
+    () => ({ loadEntryDebugRaw, submitSecrets, loadSecretBackend: loadBackend }),
+    [loadEntryDebugRaw, submitSecrets, loadBackend],
+  )
   const toolPayloadStore = useMemo(
     () => createToolPayloadStore(async (entryIds) => (
       await socket.command<TranscriptEntry[]>({ type: "chat.getToolEntries", chatId, entryIds }) ?? []
@@ -287,7 +294,8 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
     onEdit: handleEditSchedule,
   }), [chatId, handleEditSchedule, session.runtime?.schedules])
 
-  const handleCancel = useCallback(() => { void session.handleCancel() }, [session.handleCancel])
+  const handleCancel = useCallback((options?: { cascade?: boolean }) => { void session.handleCancel(options) }, [session.handleCancel])
+  const cascadingSubchats = countCascadingSubchats(session.runtime?.subagents)
   const handleListSkills = useCallback(
     (skillProvider: AgentProvider) => socket.command<ChatSkillsSnapshot>({
       type: "chat.listSkills",
@@ -339,6 +347,7 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
             latestToolIds={session.latestToolIds}
             isProcessing={session.isProcessing}
             runtimeStatus={session.runtimeStatus}
+            queuePaused={Boolean(session.runtime?.queuePaused)}
             isDraining={session.isDraining}
             commandError={session.commandError}
             onStopDraining={session.handleStopDraining}
@@ -358,6 +367,8 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
             onJumpRequestHandled={onJumpRequestHandled}
             hasOlderMessages={session.hasOlderMessages}
             transcriptOutline={session.transcriptOutline}
+            turnFolds={session.turnFolds}
+            forkBoundary={session.forkBoundary}
             onLoadOlderMessages={session.loadOlderMessages}
             isLoadingOlderMessages={session.isLoadingOlderMessages}
             scrollToBottom={scrollToTranscriptEnd}
@@ -381,8 +392,7 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
           hasSelectedProject
           runtimeStatus={session.runtimeStatus}
           canCancel={session.canCancel}
-          firstQueuedMessageId={session.queuedMessages[0]?.id ?? null}
-          onSteerQueuedMessage={session.handleSteerQueuedMessage}
+          cascadingSubchats={cascadingSubchats}
           projectId={projectId}
           projectPath={projectPath}
           projectRepoLabel={projectRepoLabel}
@@ -395,6 +405,8 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
           onListSkills={handleListSkills}
           placeholder={`Message ${title}`}
           secondary
+          oldestQueuedMessageId={session.queuedMessages[0]?.id ?? null}
+          onSendQueuedNow={session.handleSteerQueuedMessage}
         />
       </div>
     </ChatSchedulesProvider>

@@ -1,5 +1,6 @@
 import type {
   AgentProvider,
+  ChatNextRun,
   ChatSchedule,
   KannaStatus,
   MessageSource,
@@ -8,37 +9,13 @@ import type {
   TranscriptEntry,
 } from "../shared/types"
 import { stripSystemMessages } from "../shared/message-preview"
+import { getCodexReasoningOptions, providerHasKannaTools } from "../shared/types"
 import { buildAgentToAgentNote, type AgentToAgentTurn } from "./agent-to-agent"
 import type { ChatChange, ChatCommands } from "./chat-commands"
 import type { EventStore } from "./event-store"
 import type { ChatRecord } from "./events"
 import { renderToolResultContent } from "./handoff"
-import { getServerProviderCatalog, SERVER_PROVIDERS } from "./provider-catalog"
-import {
-  compareTicketsByActivity,
-  snapshotTickets,
-  ticketAttentionCount,
-  ticketLinkPath,
-  type TicketArtifact,
-  type TicketChatInfo,
-  type TicketChatState,
-  type TicketHandoff,
-  type TicketRecord,
-  type TicketState,
-} from "../shared/tickets"
-import type { ChatAttachment } from "../shared/types"
-import type { ClientCommand } from "../shared/protocol"
-import { TicketBoard } from "./ticket-board"
-import {
-  agentTicketDetail,
-  agentTicketSummary,
-  buildTicketNudge,
-  buildTicketReopenMessage,
-  buildTicketReplyHeader,
-  stillAskingNote,
-  ticketReportLine,
-} from "./ticket-messages"
-import type { TicketStore } from "./ticket-store"
+import { getServerProviderCatalog, normalizeServerModel, SERVER_PROVIDERS } from "./provider-catalog"
 import {
   computeFirstRun,
   MIN_SCHEDULE_INTERVAL_MS,
@@ -46,28 +23,6 @@ import {
   ScheduleRunner,
   type ScheduleFireResult,
 } from "./schedules"
-
-/**
- * The ticket a hand-off's result names: `ticket: { id, number, link }`, which
- * clients read off the tool result, and `link` the agent copies to link it.
- *
- * `reopened` and `note` when the hand-off took a Done ticket back out of
- * Done. A delegator once reopened Done tickets for new asks without noticing;
- * the note puts the rule where the reopen happens.
- */
-interface HandedOffTicket { id: string; number: number; link: string; reopened?: true; note?: string }
-
-function handedOffTicket(delegatorChatId: string, ticket: Pick<TicketRecord, "id" | "number">, reopened = false): HandedOffTicket {
-  return {
-    id: ticket.id,
-    number: ticket.number,
-    link: ticketLinkPath(delegatorChatId, ticket.id),
-    ...(reopened ? { reopened: true as const, note: `Reopened #${ticket.number}, which was Done. A new ask needs a new ticket.` } : {}),
-  }
-}
-
-/** A composer's settings for a turn, as `chat.send` carries them: what a ticket reply runs the delegator with. */
-type TurnSettings = Partial<Pick<Extract<ClientCommand, { type: "chat.send" }>, "provider" | "model" | "modelOptions" | "planMode" | "autoPlan">>
 
 /**
  * What an agent can do to chats, and the rules that keep that safe.
@@ -92,7 +47,27 @@ type TurnSettings = Partial<Pick<Extract<ClientCommand, { type: "chat.send" }>, 
  * on and hear back. Its agent is asked to keep every chat it uses under it,
  * and that is not left to the asking: whatever it passes, a chat it creates
  * or forks is its sub-chat, and a chat it messages is adopted.
+ *
+ * Whether the sidebar lists a chat is its own field (`ChatRecord.hidden`),
+ * not the parent link. A chat started under another is hidden and an adopted
+ * one is listed, unless the agent passes `showInSidebar`. A delegator's
+ * listed chat is still its sub-chat: the user asked to see the work, not to
+ * take it from the chat that runs it.
  */
+
+/**
+ * What a chat an agent makes is: the agent has to say, as nothing in a
+ * chat's message tells Kanna whether it was meant to coordinate or to work.
+ * Here for `setSchedule`, which asks the same, and for the tools' schemas.
+ */
+export const DELEGATOR_DESCRIPTION = "Required. false for a chat that does the work itself, almost always the right choice. true for a chat that coordinates sub-chats of its own and does none of the work."
+export const DELEGATOR_REQUIRED = (tool: string) => `${tool} needs delegator: false for a chat that does the work itself, true for one that coordinates sub-chats of its own and does none of the work.`
+
+/** Where a new schedule's runs go, which `setSchedule` asks for outright. */
+export const NEW_CHAT_REQUIRED = "set_schedule needs newChat to create a schedule: false sends every run to one existing chat (chatId, or this chat), which suits almost every automation; true starts a new chat on each run, only for runs that are each independent."
+
+/** A chat with no parent is in no task log, so a list is the only place it is shown. */
+const UNLISTED_ORPHAN_ERROR = "A chat that is not a sub-chat of this one has to be in the sidebar: nothing else would show it. Leave showInSidebar unset, or keep the chat a sub-chat."
 
 /** Agent-created chats nest at most this deep below a chat the user started. */
 export const MAX_CHAT_DEPTH = 3
@@ -131,6 +106,8 @@ const CLOSE_OUT_GRACE_MS = 60_000
 /** The coordinator, as far as the orchestrator needs it. Narrow so tests can stand in for it. */
 export interface OrchestratorAgent {
   isBusy(chatId: string): boolean
+  /** Whether its running turn was told it is a delegator. Undefined with none running. */
+  turnDelegator?(chatId: string): boolean | undefined
   isDraining(chatId: string): boolean
   /** Work handed to another agent of the provider's is still going. What a chat waits on. */
   hasDelegatedWork(chatId: string): boolean
@@ -152,24 +129,7 @@ interface OrchestratorArgs {
   now?: () => number
   /** Tests shorten it. See `CLOSE_OUT_GRACE_MS`. */
   closeOutGraceMs?: number
-  /**
-   * Where delegators' ticket boards are kept. Without it there are no
-   * tickets, and a delegator hands work off without naming one.
-   */
-  tickets?: TicketStore
 }
-
-/**
- * What names the ticket a delegator's hand-off is for: one it has, or one
- * to create in the same call.
- */
-export interface TicketChoice {
-  ticketId?: string
-  ticket?: { title: string; body?: string }
-}
-
-/** A hand-off's ticket once checked: found, or to be created when the hand-off goes through. */
-type TicketTarget = { ticket: TicketRecord } | { create: { title: string; body?: string } }
 
 /**
  * A chat's state as an agent should read it. `running` covers queued work.
@@ -220,13 +180,22 @@ export interface AgentChatSummary {
   parentChatId?: string
   /** The parent adopted it and did not start it. See `ChatRecord.adopted`. */
   adopted?: true
+  /** Not in the user's sidebar: shown with its parent. See `ChatRecord.hidden`. */
+  hidden?: true
   /** It hands work to the chats under it instead of doing it. See `ChatRecord.delegator`. */
   delegator?: true
+  /** Settings staged for its next turn (`update_chat`). See `ChatNextRun`. */
+  nextRun?: { provider: AgentProvider; model?: string; effort?: string; planMode: boolean }
   forkedFromChatId?: string
   createdByChatId?: string
   lastMessageAt?: string
   turnCount: number
   queuedMessages: number
+  /**
+   * Its last turn was stopped and the queue is held: nothing in it starts on
+   * its own. `update_queued_message` with `send_now` resumes it.
+   */
+  queuePaused?: true
   archived?: true
   pinned?: true
   done?: true
@@ -296,8 +265,6 @@ interface ReadableRow {
 interface ReportSection {
   header: string
   reply?: string
-  /** A delegator's report: the tickets the header names. Rides on the report's source (`MessageSource.tickets`). */
-  ticketIds?: string[]
 }
 
 interface RunOptions {
@@ -305,6 +272,52 @@ interface RunOptions {
   model?: string
   effort?: string
   planMode?: boolean
+}
+
+/** What a run falls back to for each setting a message leaves out. */
+interface RunDefaults {
+  provider: AgentProvider | null
+  model?: string
+  effort?: string
+  planMode: boolean
+  autoPlan: boolean
+}
+
+/**
+ * A model the provider lists. Pi's are open-ended (any OpenRouter id), so any
+ * id goes there. The others' lists are the live ones their harness reported.
+ */
+function checkModel(provider: AgentProvider, model: string) {
+  if (provider === "pi") return
+  const catalog = getServerProviderCatalog(provider)
+  const id = normalizeServerModel(provider, model)
+  if (!catalog.models.some((option) => option.id === id || option.aliases?.includes(model))) {
+    throw new Error(`${catalog.label} has no model "${model}". get_context lists each provider's models.`)
+  }
+}
+
+/** An effort the provider offers, and the model takes. With no model, the provider's default model. */
+function checkEffort(provider: AgentProvider, model: string | undefined, effort: string) {
+  const catalog = getServerProviderCatalog(provider)
+  if (catalog.efforts.length === 0) throw new Error(`${catalog.label} has no reasoning effort to set.`)
+  const modelId = normalizeServerModel(provider, model)
+  const option = catalog.models.find((candidate) => candidate.id === modelId)
+  if (option && !option.supportsEffort) throw new Error(`${option.label} takes no reasoning effort.`)
+  const offered = provider === "codex"
+    ? getCodexReasoningOptions(modelId, catalog.models).map((entry) => entry.id)
+    : catalog.efforts.map((entry) => entry.id).filter((id) => provider !== "claude" || id !== "max" || option?.supportsMaxReasoningEffort)
+  if (!offered.includes(effort)) {
+    throw new Error(`${option?.label ?? modelId} has no "${effort}" effort. It takes: ${offered.join(", ")}.`)
+  }
+}
+
+function summarizeNextRun(run: ChatNextRun): NonNullable<AgentChatSummary["nextRun"]> {
+  return {
+    provider: run.provider,
+    ...(run.model ? { model: run.model } : {}),
+    ...(run.effort ? { effort: run.effort } : {}),
+    planMode: run.planMode,
+  }
 }
 
 function chatLink(chatId: string) {
@@ -402,15 +415,6 @@ export class ChatOrchestrator {
   private readonly closeOutGraceMs: number
   private childIndex: { version: number; byParent: Map<string, ChatRecord[]> } | null = null
   private bootSweep: ReturnType<typeof setTimeout> | null = null
-  /** Delegators' ticket boards. Null when the orchestrator was built without a ticket store. */
-  readonly tickets: TicketBoard | null
-  /**
-   * Hand-offs whose send has not returned. Until it does, nothing knows
-   * whether the message went into a turn or the queue (`placeHandoff`).
-   */
-  private readonly sendingHandoffs = new Set<string>()
-  /** Per chat: the queued message its starting turn took, until that turn's start places its hand-offs. */
-  private readonly takenMessages = new Map<string, string>()
 
   constructor(args: OrchestratorArgs) {
     this.store = args.store
@@ -420,9 +424,6 @@ export class ChatOrchestrator {
     this.onError = args.onError ?? (() => {})
     this.now = args.now ?? Date.now
     this.closeOutGraceMs = args.closeOutGraceMs ?? CLOSE_OUT_GRACE_MS
-    this.tickets = args.tickets
-      ? new TicketBoard({ store: args.tickets, chatInfo: (chatId) => this.ticketChatInfo(chatId), now: this.now })
-      : null
     this.schedules = new ScheduleRunner({
       store: this.store,
       fire: (schedule) => this.fireSchedule(schedule),
@@ -489,9 +490,21 @@ export class ChatOrchestrator {
     if (this.agent.isBusy(chat.id) || this.agent.isDraining(chat.id)) return true
     // A queue normally drains as soon as the turn ends, so messages in it mean
     // a turn is about to start. The exception is a stopped chat, whose queue
-    // is parked until someone sends again.
+    // is parked until someone sends again (`isQueuePaused`).
     const queued = this.store.getQueuedMessages(chat.id).length
     return queued > 0 && chat.lastTurnOutcome !== "cancelled"
+  }
+
+  /**
+   * A stop holds the queue: the next message does not start when the turn
+   * ends, so a person who stopped a chat can change what was lined up before
+   * it runs. That holds for a sub-chat stopped with its parent too. Nothing
+   * releases it but a send, so it is shown as paused, to the user and to
+   * agents, with sending one now as the way on.
+   */
+  isQueuePaused(chat: ChatRecord) {
+    if (chat.lastTurnOutcome !== "cancelled" || this.agent.isBusy(chat.id)) return false
+    return this.store.getQueuedMessages(chat.id).length > 0
   }
 
   /**
@@ -519,8 +532,13 @@ export class ChatOrchestrator {
    * parent started does for as long as it works. An adopted one has turns its
    * parent never asked for (the user typing in it), so it holds the parent
    * only until the report it owes is in.
+   *
+   * Neither does while a schedule's run is what it owes (`reportScheduleId`).
+   * The parent never asked for that turn, and a schedule that runs every few
+   * minutes would keep it waiting for good. The report still wakes it.
    */
   private holdsParent(child: ChatRecord, seen?: Set<string>) {
+    if (child.reportScheduleId) return false
     if (this.isReportDue(child)) return true
     return !child.adopted && this.isLive(child.id, seen)
   }
@@ -550,8 +568,9 @@ export class ChatOrchestrator {
       if (!this.isReportDue(chat) && this.isSelfSettled(chat)) continue
       // A chat with a live sub-chat is live itself, so the wait goes all the
       // way up. A parent already in the set has had its own walked. The walk
-      // ends at an adopted chat that owes nothing (`holdsParent`).
-      while (chat?.parentChatId && (!chat.adopted || this.isReportDue(chat)) && !waiting.has(chat.parentChatId)) {
+      // ends at an adopted chat that owes nothing, and at one on a
+      // schedule's run (`holdsParent`).
+      while (chat?.parentChatId && !chat.reportScheduleId && (!chat.adopted || this.isReportDue(chat)) && !waiting.has(chat.parentChatId)) {
         waiting.add(chat.parentChatId)
         chat = this.store.getChat(chat.parentChatId)
       }
@@ -581,6 +600,12 @@ export class ChatOrchestrator {
     return Boolean(child.reportOwed) || this.reporting.has(child.id)
   }
 
+  /** The parent a sub-chat's report would reach. None when it is gone or put away, where `deliverReport` drops a report. */
+  private reportableParent(chat: ChatRecord) {
+    const parent = chat.parentChatId ? this.store.getChat(chat.parentChatId) : null
+    return parent && !parent.archivedAt ? parent : null
+  }
+
   private statusOf(chat: ChatRecord): AgentChatStatus {
     if (this.agent.getActiveStatuses().get(chat.id) === "waiting_for_user") return "needs_input"
     if (this.hasTurnInFlight(chat)) return "running"
@@ -604,12 +629,15 @@ export class ChatOrchestrator {
       planMode: chat.planMode,
       ...(chat.parentChatId ? { parentChatId: chat.parentChatId } : {}),
       ...(chat.adopted ? { adopted: true as const } : {}),
+      ...(chat.hidden ? { hidden: true as const } : {}),
       ...(chat.delegator ? { delegator: true as const } : {}),
+      ...(chat.nextRun ? { nextRun: summarizeNextRun(chat.nextRun) } : {}),
       ...(chat.forkedFromChatId ? { forkedFromChatId: chat.forkedFromChatId } : {}),
       ...(chat.createdByChatId ? { createdByChatId: chat.createdByChatId } : {}),
       ...(chat.lastMessageAt ? { lastMessageAt: iso(chat.lastMessageAt) } : {}),
       turnCount: chat.turnCount ?? 0,
       queuedMessages: this.store.getQueuedMessages(chat.id).length,
+      ...(this.isQueuePaused(chat) ? { queuePaused: true as const } : {}),
       ...(chat.archivedAt ? { archived: true as const } : {}),
       ...(chat.pinnedAt ? { pinned: true as const } : {}),
       ...(chat.doneAt ? { done: true as const } : {}),
@@ -735,7 +763,7 @@ export class ChatOrchestrator {
   private resolveRun(
     actorChatId: string,
     requested: RunOptions,
-    defaults: { provider: AgentProvider | null; model?: string; planMode: boolean; autoPlan: boolean },
+    defaults: RunDefaults,
   ) {
     const provider = requested.provider ?? defaults.provider ?? "claude"
     if (!SERVER_PROVIDERS.some((entry) => entry.id === provider)) {
@@ -750,13 +778,31 @@ export class ChatOrchestrator {
     if (planning && requested.planMode === false) {
       throw new Error("This chat is in plan mode, so a chat it starts or messages must be in plan mode too.")
     }
+    // A model belongs to its provider, so a default is not carried across a
+    // switch. Nor is an effort across a change of model: it was for that one.
+    const model = requested.model ?? (sameProvider ? defaults.model : undefined)
+    const effort = requested.effort ?? (sameProvider && requested.model === undefined ? defaults.effort : undefined)
+    if (requested.model !== undefined) checkModel(provider, requested.model)
+    if (requested.effort !== undefined) checkEffort(provider, model, requested.effort)
     return {
       provider,
-      // A model belongs to its provider, so a default is not carried across a switch.
-      model: requested.model ?? (sameProvider ? defaults.model : undefined),
-      effort: requested.effort,
+      model,
+      effort,
       planMode: catalog.supportsPlanMode && (planning || (requested.planMode ?? defaults.planMode)),
       autoPlan: sameProvider && catalog.supportsAutoPlanMode ? defaults.autoPlan : false,
+    }
+  }
+
+  /**
+   * What a chat runs with when a message to it names nothing: what an agent
+   * staged for it with `update_chat`, or else what its last turn ran with.
+   */
+  private ownRun(chat: ChatRecord): RunDefaults {
+    return chat.nextRun ?? {
+      provider: chat.provider,
+      model: chat.lastModel,
+      planMode: chat.planMode,
+      autoPlan: chat.autoPlan,
     }
   }
 
@@ -983,20 +1029,29 @@ export class ChatOrchestrator {
 
   // ── Writes ─────────────────────────────────────────────────────────────
 
-  async createChat(actorChatId: string, input: RunOptions & TicketChoice & {
+  async createChat(actorChatId: string, input: RunOptions & {
     message: string
+    /** The work it does. Required by the tool; the user's own creations may have none. */
     title?: string
     projectId?: string
     subchat?: boolean
+    /** Overrides where it is shown. By default a sub-chat is hidden and any other chat listed. */
+    showInSidebar?: boolean
+    /**
+     * Makes it a delegator, or not. By default a sub-chat is a worker and any
+     * other chat follows Delegator mode, as the user's own do (`ChatCommands.create`).
+     */
+    delegator?: boolean
   }) {
     const caller = this.requireChat(actorChatId)
     // A delegator's chats are always under it. See the note at the top.
-    const subchat = caller.delegator ? true : input.subchat ?? true
+    const subchat = this.isDelegating(caller) ? true : input.subchat ?? true
+    const hidden = input.showInSidebar === undefined ? subchat : !input.showInSidebar
+    if (hidden && !subchat) throw new Error(UNLISTED_ORPHAN_ERROR)
     const projectId = input.projectId ?? caller.projectId
     if (!this.store.getProject(projectId)) {
       throw new Error(`Project ${projectId} not found. get_context lists the projects.`)
     }
-    const ticket = this.chooseTicket(caller, input)
     this.checkBudget(actorChatId)
     const run = this.resolveRun(actorChatId, input, {
       provider: caller.provider,
@@ -1004,39 +1059,48 @@ export class ChatOrchestrator {
       planMode: false,
       autoPlan: false,
     })
+    if (input.delegator) this.checkCanDelegate(run.provider)
 
     const created = await this.commands.create(projectId, {
       createdByChatId: actorChatId,
       ...(subchat ? { parentChatId: actorChatId } : {}),
-    })
+    }, { hidden, ...(input.delegator !== undefined ? { delegator: input.delegator } : {}) })
     const chat = this.requireChat(created.result.chatId)
     if (input.title?.trim()) await this.commands.rename(chat.id, input.title)
-    const sent = await this.send(actorChatId, chat, input.message, run, { report: subchat, ticket })
+    await this.send(actorChatId, chat, input.message, run, { report: subchat })
     this.push(created.changed!)
-    return { ...this.summarize(this.requireChat(chat.id)), ...(sent.ticket ? { ticket: sent.ticket } : {}) }
+    return this.summarize(this.requireChat(chat.id))
   }
 
-  async forkChat(actorChatId: string, input: RunOptions & TicketChoice & {
+  async forkChat(actorChatId: string, input: RunOptions & {
     chatId?: string
     message?: string
+    /** The new work's. A fork is how a chat's context is reused for new work, so the tool requires one. */
     title?: string
     subchat?: boolean
+    /** As for `createChat`. */
+    showInSidebar?: boolean
+    /** Makes the fork a delegator, or not. By default it keeps the source's role. */
+    delegator?: boolean
   }) {
     const source = this.requireChat(input.chatId ?? actorChatId)
     const caller = this.requireChat(actorChatId)
     // A fork handed work is delegation, so it reports back unless told not to.
     // A delegator's fork is under it either way.
-    const subchat = caller.delegator ? true : input.subchat ?? Boolean(input.message)
-    const ticket = this.chooseTicket(caller, input)
+    const subchat = this.isDelegating(caller) ? true : input.subchat ?? Boolean(input.message)
+    const hidden = input.showInSidebar === undefined ? subchat : !input.showInSidebar
+    if (hidden && !subchat) throw new Error(UNLISTED_ORPHAN_ERROR)
+    if (input.delegator) this.checkCanDelegate(input.provider ?? source.provider)
     this.checkBudget(actorChatId)
     const forked = await this.commands.fork(source.id, {
       createdByChatId: actorChatId,
       ...(subchat ? { parentChatId: actorChatId } : {}),
-    })
+    }, { hidden })
     const chat = this.requireChat(forked.result.chatId)
-    if (input.title?.trim()) await this.commands.rename(chat.id, input.title)
-    // Results name the ticket as `ticket: { id, number }`, which clients read off a hand-off's tool result.
-    let handedOff: HandedOffTicket | undefined
+    if (input.delegator !== undefined && Boolean(chat.delegator) !== input.delegator) {
+      await this.commands.setDelegator(chat.id, input.delegator)
+    }
+    if (input.title?.trim()) await this.commands.rename(chat.id, input.title.trim())
     if (input.message) {
       const run = this.resolveRun(actorChatId, input, {
         provider: chat.provider,
@@ -1044,59 +1108,74 @@ export class ChatOrchestrator {
         planMode: chat.planMode,
         autoPlan: chat.autoPlan,
       })
-      handedOff = (await this.send(actorChatId, chat, input.message, run, { report: subchat, ticket })).ticket
-    } else if (ticket) {
-      // A copy with no message has no work yet and owes nothing, but it is
-      // the ticket's: the hand-off is what links it.
-      const { ticket: record, reopened } = await this.startHandoff(actorChatId, ticket, chat.id, { outstanding: false })
-      handedOff = handedOffTicket(actorChatId, record, reopened)
+      await this.send(actorChatId, chat, input.message, run, { report: subchat })
     }
     this.push({ ...forked.changed, chatIds: [chat.id] })
-    return { ...this.summarize(this.requireChat(chat.id)), ...(handedOff ? { ticket: handedOff } : {}) }
+    return this.summarize(this.requireChat(chat.id))
   }
 
-  async sendMessage(actorChatId: string, input: RunOptions & TicketChoice & {
+  async sendMessage(actorChatId: string, input: RunOptions & {
     chatId: string
     message: string
+    /**
+     * What the chat works on: its title unchanged for a follow-up on its own
+     * work, a new one when it is reused for new work. The tool requires it,
+     * so keeping it is a choice; none keeps it too. Applied to this chat's
+     * own sub-chats only; see below.
+     */
+    title?: string
     delivery?: "queue" | "steer"
     adopt?: boolean
+    /**
+     * Lists the chat in the sidebar, or takes it out. Only for a sub-chat of
+     * this one: one it started, or adopts with this message. Applied once the
+     * message is sent.
+     */
+    showInSidebar?: boolean
   }) {
     if (input.chatId === actorChatId) {
       throw new Error("A chat cannot message itself. Use set_schedule to send this chat a message later.")
     }
     const target = this.requireChat(input.chatId)
-    const ticket = this.chooseTicket(this.requireChat(actorChatId), input)
-    const run = this.resolveRun(actorChatId, input, {
-      provider: target.provider,
-      model: target.lastModel,
-      planMode: target.planMode,
-      autoPlan: target.autoPlan,
-    })
+    const run = this.resolveRun(actorChatId, input, this.ownRun(target))
     // Before the send: the turn it starts is told who its parent is, and the
     // report it earns is addressed by the link.
-    const delegating = Boolean(this.requireChat(actorChatId).delegator)
+    const delegating = this.isDelegating(this.requireChat(actorChatId))
+    // Checked before anything is done, so a refusal leaves nothing behind.
+    if (input.showInSidebar !== undefined && target.parentChatId !== actorChatId && !input.adopt && !delegating) {
+      throw new Error("showInSidebar is only for a sub-chat of this chat. Pass adopt: true to make it one with this message.")
+    }
     const adoption = input.adopt || delegating ? await this.adopt(actorChatId, target, { forced: delegating && !input.adopt }) : null
-    let sent: { queuedMessageId?: string; ticket?: HandedOffTicket }
+    // Named for the work it is given, before the message lands, so the
+    // sidebar says what it is doing from the start. Only a chat of this
+    // one's: one it started, or adopts here. A message to anyone else's chat,
+    // the user's own among them, leaves its name alone. One adopted is
+    // renamed even while the user has it open: the server cannot tell.
+    const title = input.title?.trim() || target.title
+    const ownChat = this.requireChat(target.id).parentChatId === actorChatId
+    const previousTitle = ownChat && title !== target.title ? target.title : null
+    if (previousTitle !== null) {
+      await this.commands.rename(target.id, title)
+      this.push({ sidebar: true, chatIds: [target.id] })
+    }
+    let sent: { queuedMessageId?: string }
     try {
       sent = await this.send(actorChatId, target, input.message, run, {
         // Only its own parent is owed a sub-chat's result.
         report: this.requireChat(target.id).parentChatId === actorChatId,
         steer: input.delivery === "steer",
-        ticket,
       })
     } catch (error) {
       // The caller is told the send failed, so nothing of it may remain.
+      if (previousTitle !== null) await this.commands.rename(target.id, previousTitle).catch(() => {})
       await adoption?.undo().catch(() => {})
       throw error
     }
+    if (input.showInSidebar !== undefined) await this.store.setChatHidden(target.id, !input.showInSidebar)
     if (!adoption) {
       this.push({ sidebar: true, chatIds: [target.id] })
     } else {
       if (adoption.formerParentChatId) {
-        // Its result goes here now, so a delegator it worked for is owed nothing on its tickets.
-        await this.tickets?.settle(adoption.formerParentChatId, target.id).catch((error) => {
-          this.onError(`could not settle the tickets of chat ${target.id} after its adoption: ${errorMessage(error)}`)
-        })
         await this.tellFormerParent(adoption.formerParentChatId, target.id, adoption.owedFormerParent)
       }
       // Both task logs changed: the new parent's gained a row, the old one's lost it.
@@ -1109,8 +1188,20 @@ export class ChatOrchestrator {
       ...this.summarize(this.requireChat(target.id)),
       started: sent.queuedMessageId === undefined,
       ...(sent.queuedMessageId === undefined ? {} : { queuedMessageId: sent.queuedMessageId }),
-      ...(sent.ticket ? { ticket: sent.ticket } : {}),
+      // What it did with the title, so the agent sees whether it kept or changed it.
+      titleChanged: previousTitle !== null,
+      ...(!ownChat && title !== target.title ? { note: "Not renamed: it is not a sub-chat of this chat. Pass adopt: true to hand it work as yours, and title it." } : {}),
     }
+  }
+
+  /**
+   * Whether the parent rule applies to what this chat does. Its running turn
+   * decides: the agent hears of a flip on its next turn, and enforcing the
+   * new flag sooner would hold it to what it was never told, or drop the
+   * adoption its instructions promised it.
+   */
+  private isDelegating(chat: ChatRecord) {
+    return this.agent.turnDelegator?.(chat.id) ?? Boolean(chat.delegator)
   }
 
   /**
@@ -1138,8 +1229,14 @@ export class ChatOrchestrator {
       parent: target.parentChatId ? { parentChatId: target.parentChatId, adopted: Boolean(target.adopted) } : null,
       reportOwed: Boolean(target.reportOwed),
       reportedThrough: target.reportedThrough,
+      reportScheduleId: target.reportScheduleId,
+      hidden: Boolean(target.hidden),
     }
     await this.store.setChatParent(target.id, { parentChatId: actorChatId, adopted: true })
+    // An adopted chat is listed, as it was when visibility followed the parent
+    // link: one hidden under the parent that started it comes out from there.
+    // `showInSidebar` on the same message can still hide it.
+    await this.store.setChatHidden(target.id, false)
     // What it owed, and what it had already told, were the former parent's.
     // The new one starts with nothing heard, and a turn in flight was not its.
     await this.store.setReportOwed(target.id, false)
@@ -1150,9 +1247,13 @@ export class ChatOrchestrator {
       owedFormerParent: former.parent !== null && former.reportOwed,
       undo: async () => {
         await this.store.setChatParent(target.id, former.parent)
-        if (!former.reportOwed) await this.store.setReportOwed(target.id, false)
-        else if (former.reportedThrough === undefined) await this.store.setReportOwed(target.id, true)
-        else await this.store.setReportedThrough(target.id, former.reportedThrough)
+        await this.store.setChatHidden(target.id, former.hidden)
+        if (!former.reportOwed) {
+          await this.store.setReportOwed(target.id, false)
+          return
+        }
+        await this.store.setReportOwed(target.id, true, { scheduleId: former.reportScheduleId })
+        if (former.reportedThrough !== undefined) await this.store.setReportedThrough(target.id, former.reportedThrough)
       },
     }
   }
@@ -1177,28 +1278,20 @@ export class ChatOrchestrator {
   /**
    * One chat's agent sending another a message. Returns the queue id when the
    * message is waiting behind a turn, and none when its own turn has started.
-   *
-   * From a delegator it is also a hand-off on `ticket`, minted before the
-   * message goes so that a turn failing at once still reports against it.
    */
   private async send(
     actorChatId: string,
     target: ChatRecord,
     content: string,
     run: ReturnType<ChatOrchestrator["resolveRun"]>,
-    options: { report: boolean; steer?: boolean; ticket?: TicketTarget | null },
-  ): Promise<{ queuedMessageId?: string; ticket?: HandedOffTicket }> {
+    options: { report: boolean; steer?: boolean },
+  ): Promise<{ queuedMessageId?: string }> {
     const source: MessageSource = { kind: "agent", chatId: actorChatId }
     // Marked before the turn starts: a turn that fails at once still ends, and
-    // that end is what sends the report.
+    // that end is what sends the report. One owed for a schedule's run becomes
+    // the parent's own, which it waits on (`ChatRecord.reportScheduleId`).
     if (options.report) await this.store.setReportOwed(target.id, true)
-    let ticket: TicketRecord | null = null
-    let delegationId: string | null = null
-    let reopened = false
     try {
-      if (options.ticket) ({ ticket, delegationId, reopened } = await this.startHandoff(actorChatId, options.ticket, target.id))
-      if (delegationId) this.sendingHandoffs.add(delegationId)
-      const handedOff = ticket ? { ticket: handedOffTicket(actorChatId, ticket, reopened) } : {}
       if (options.steer) {
         const { provider, model, effort, planMode, autoPlan } = run
         // A steer either starts the message or throws, so nothing is left queued.
@@ -1206,137 +1299,68 @@ export class ChatOrchestrator {
           { type: "message.enqueue", chatId: target.id, content, provider, model, planMode, autoPlan, steer: true },
           { source, effort },
         )
-        if (delegationId) await this.placeHandoff(actorChatId, target.id, delegationId)
-        return handedOff
+        return {}
       }
       const sent = await this.commands.send({ type: "chat.send", chatId: target.id, content, ...run }, { source })
-      const queuedMessageId = "queued" in sent.result ? sent.result.queuedMessageId : undefined
-      if (delegationId) await this.placeHandoff(actorChatId, target.id, delegationId, queuedMessageId)
-      return queuedMessageId ? { queuedMessageId, ...handedOff } : handedOff
+      return "queued" in sent.result ? { queuedMessageId: sent.result.queuedMessageId } : {}
     } catch (error) {
       if (options.report) await this.store.setReportOwed(target.id, false).catch(() => {})
-      if (delegationId) await this.tickets?.settle(actorChatId, target.id, [delegationId]).catch(() => {})
-      // An inline ticket was made all the same. Retrying with it again would make a second.
-      const retry = ticket ? ` The hand-off was recorded on ticket #${ticket.number}; pass ticketId "${ticket.id}" to try again.` : ""
-      throw new Error(`Chat ${target.id} exists, but its turn did not start: ${errorMessage(error)}${retry}`)
-    } finally {
-      if (delegationId) this.sendingHandoffs.delete(delegationId)
+      throw new Error(`Chat ${target.id} exists, but its turn did not start: ${errorMessage(error)}`)
     }
   }
 
-  /**
-   * Says where a hand-off's message went once its send returns: into the
-   * chat's queue, or into the turn it started or was steered into. Placed
-   * here and not by the turn's start (`placeQueuedHandoffs`), because the
-   * send is what knows which message is this hand-off's.
-   */
-  private async placeHandoff(actorChatId: string, childChatId: string, delegationId: string, queuedMessageId?: string) {
-    const board = this.tickets
-    const handoff = board?.findHandoff(actorChatId, delegationId)
-    if (!board || !handoff || handoff.turn !== null) return
-    // Still waiting: the turn that takes it from the queue places it.
-    if (queuedMessageId && this.store.getQueuedMessage(childChatId, queuedMessageId)) {
-      await board.delivered(actorChatId, [handoff], { queuedMessageId })
-      return
-    }
-    await board.delivered(actorChatId, [handoff], { turn: this.store.getChat(childChatId)?.turnCount ?? 0 })
-  }
-
-  /**
-   * A turn of the chat began: the hand-offs whose queued message it took
-   * are its, and only those. The coordinator says which message that was as
-   * it leaves the queue (`handleQueuedMessageRemoved`), just before the turn
-   * starts.
-   *
-   * Not "every message gone from the queue": one removed by hand left too,
-   * and a turn that ran something else once counted its hand-off as done
-   * (a delegator moved a commit ahead of a ticket's work, and the commit's
-   * report said the ticket had finished). A removal withdraws its hand-offs
-   * as it happens, so a message gone while another was taken went unsent.
-   * One gone with no record of any take (a restart between the two, or a
-   * store without the hook) is read the old way, as taken by this turn.
-   */
-  private placeQueuedHandoffs(chat: ChatRecord) {
-    const board = this.tickets
-    const takenMessageId = this.takenMessages.get(chat.id)
-    this.takenMessages.delete(chat.id)
-    if (!board || !chat.parentChatId) return
-    const taken: TicketHandoff[] = []
-    const gone: TicketHandoff[] = []
-    for (const handoff of board.queuedFor(chat.parentChatId, chat.id)) {
-      if (!handoff.queuedMessageId) {
-        // A send still under way places its own hand-off when it returns.
-        if (!this.sendingHandoffs.has(handoff.delegationId)) taken.push(handoff)
-      } else if (handoff.queuedMessageId === takenMessageId) {
-        taken.push(handoff)
-      } else if (!this.store.getQueuedMessage(chat.id, handoff.queuedMessageId)) {
-        (takenMessageId === undefined ? taken : gone).push(handoff)
-      }
-    }
-    const parentChatId = chat.parentChatId
-    if (taken.length > 0) {
-      void board.delivered(parentChatId, taken, { turn: chat.turnCount ?? 0 }).catch((error) => {
-        this.onError(`could not place hand-offs to chat ${chat.id} in its turn: ${errorMessage(error)}`)
-      })
-    }
-    if (gone.length > 0) void this.withdrawHandoffs(parentChatId, gone)
-  }
-
-  /**
-   * A message left a chat's queue. `taken`: a turn is starting with it, and
-   * `placeQueuedHandoffs` places its hand-offs there. Otherwise it was
-   * removed unsent (the user, or an agent's `update_queued_message`), and
-   * the hand-offs it carried are withdrawn: no chat ever had that work.
-   */
-  handleQueuedMessageRemoved(chatId: string, queuedMessageId: string, taken: boolean) {
-    if (taken) {
-      this.takenMessages.set(chatId, queuedMessageId)
-      return
-    }
-    const chat = this.store.getChat(chatId)
-    if (!chat?.parentChatId || !this.tickets) return
-    const carried = this.tickets.carriedBy(chat.parentChatId, chatId, queuedMessageId)
-    if (carried.length > 0) void this.withdrawHandoffs(chat.parentChatId, carried)
-  }
-
-  private async withdrawHandoffs(delegatorChatId: string, handoffs: readonly TicketHandoff[]) {
-    try {
-      await this.tickets!.withdraw(delegatorChatId, handoffs)
-      this.push({ sidebar: true, chatIds: [delegatorChatId] })
-    } catch (error) {
-      this.onError(`could not withdraw hand-offs on ${delegatorChatId}'s board: ${errorMessage(error)}`)
-    }
-  }
-
-  async cancelChat(actorChatId: string, chatId: string) {
+  /** `cascade: false` stops the chat's turn and leaves the sub-chats it started running. */
+  async cancelChat(actorChatId: string, chatId: string, options?: { cascade?: boolean }) {
     if (chatId === actorChatId) throw new Error("This would stop your own turn. Finish your reply instead.")
     const target = this.requireChat(chatId)
     // Whoever stops a sub-chat of its own already knows it ended, so no report.
     if (this.isParentOf(target.id, actorChatId)) {
       this.forgetLaterTurn(target.id)
       await this.store.setReportOwed(target.id, false)
-      // With no report coming, nothing else would settle its hand-offs.
-      if (target.parentChatId) await this.tickets?.settle(target.parentChatId, target.id)
     }
-    await this.commands.cancel(target.id)
+    await this.commands.cancel(target.id, { cascade: options?.cascade })
     this.push({ sidebar: true, chatIds: [target.id] })
     return this.summarize(this.requireChat(target.id))
   }
 
-  async updateChat(actorChatId: string, input: {
+  /**
+   * A chat's settings, changed without a message. Run settings are staged for
+   * its next turn (`ChatNextRun`) rather than written to the chat: the turn
+   * that runs them is what switches a provider, with its handoff, and what
+   * records the model it ran with.
+   */
+  async updateChat(actorChatId: string, input: RunOptions & {
     chatId?: string
     title?: string
     pinned?: boolean
     done?: boolean
     archived?: boolean
+    /** As on `sendMessage`, for a sub-chat of this one, without the message. */
+    showInSidebar?: boolean
+    /** Makes the chat a delegator, or an ordinary chat again. See `ChatCommands.setDelegator`. */
+    delegator?: boolean
   }) {
     const chat = this.requireChat(input.chatId ?? actorChatId)
     if (input.title !== undefined && !input.title.trim()) throw new Error("The title cannot be empty.")
+    // Checked before anything is done, so a refusal leaves nothing behind.
+    if (input.showInSidebar !== undefined && chat.parentChatId !== actorChatId) {
+      throw new Error("showInSidebar is only for a sub-chat of this chat: one it started or adopted. Adopt it with send_message (adopt: true) first.")
+    }
+    const staging = input.provider !== undefined || input.model !== undefined || input.effort !== undefined || input.planMode !== undefined
+    // The rules a message's settings follow, the plan-mode ceiling among them:
+    // a chat in plan mode cannot stage its way out of it, its own next turn included.
+    const run = staging ? this.resolveRun(actorChatId, input, this.ownRun(chat)) : null
+    const flipsRole = input.delegator !== undefined && input.delegator !== Boolean(chat.delegator)
+    if (flipsRole && input.delegator) this.checkCanDelegate(run?.provider ?? chat.provider)
     const changes: Array<ChatChange | null> = []
+    // Compared with queued messages' `createdAt`, so on the store's clock.
+    if (run) await this.store.setChatNextRun(chat.id, { ...run, setAt: Date.now() })
+    if (input.showInSidebar !== undefined) await this.store.setChatHidden(chat.id, !input.showInSidebar)
     if (input.title !== undefined) changes.push((await this.commands.rename(chat.id, input.title)).changed)
     if (input.archived === false && chat.archivedAt) changes.push((await this.commands.unarchive(chat.id)).changed)
     if (input.pinned !== undefined) changes.push((await this.commands.setPinned(chat.id, input.pinned)).changed)
     if (input.done !== undefined) changes.push((await this.commands.setDone(chat.id, input.done)).changed)
+    if (flipsRole) changes.push((await this.commands.setDelegator(chat.id, input.delegator!)).changed)
     if (input.archived && !chat.archivedAt) changes.push((await this.commands.archive(chat.id)).changed)
     this.push({
       sidebar: true,
@@ -1345,7 +1369,19 @@ export class ChatOrchestrator {
     })
     // An empty chat is deleted by archiving, so there may be nothing left to describe.
     const updated = this.store.getChat(chat.id)
-    return updated ? this.summarize(updated) : { chatId: chat.id, deleted: true as const }
+    if (!updated) return { chatId: chat.id, deleted: true as const }
+    return {
+      ...this.summarize(updated),
+      // The role is in the system prompt, which a running turn cannot change.
+      ...(flipsRole ? { roleNote: `${input.delegator ? "It delegates" : "It works directly"} from its next turn, which restarts its provider session with the conversation carried over.` } : {}),
+    }
+  }
+
+  /** A delegator hands work off with the Kanna tools, which some providers are not given. */
+  private checkCanDelegate(provider: AgentProvider | null | undefined) {
+    if (!providerHasKannaTools(provider)) {
+      throw new Error(`A ${provider} chat cannot be a delegator: it has no Kanna tools to hand work to other chats with.`)
+    }
   }
 
   async updateQueuedMessage(input: { chatId: string; queuedMessageId: string; action: "remove" | "send_now" }) {
@@ -1356,11 +1392,6 @@ export class ChatOrchestrator {
     const outcome = input.action === "remove"
       ? await this.commands.dequeue({ type: "message.dequeue", chatId: chat.id, queuedMessageId: input.queuedMessageId })
       : await this.commands.steer({ type: "message.steer", chatId: chat.id, queuedMessageId: input.queuedMessageId })
-    // The store's hook does this too; here as well so the result is true at once. A second pass finds nothing.
-    if (input.action === "remove" && chat.parentChatId && this.tickets) {
-      const carried = this.tickets.carriedBy(chat.parentChatId, chat.id, input.queuedMessageId)
-      if (carried.length > 0) await this.withdrawHandoffs(chat.parentChatId, carried)
-    }
     this.push(outcome.changed!)
     return this.summarize(this.requireChat(chat.id))
   }
@@ -1372,7 +1403,10 @@ export class ChatOrchestrator {
     name?: string
     message?: string
     chatId?: string
+    /** Required to create one, unless `chatId` names the chat: false sends every run to one chat, true makes a chat per run. */
     newChat?: boolean
+    /** With `newChat`: what each chat it makes is. Required when the target becomes a new chat. */
+    delegator?: boolean
     projectId?: string
     inMinutes?: number
     runAt?: string
@@ -1394,13 +1428,30 @@ export class ChatOrchestrator {
     const content = input.message ?? existing?.content
     if (!content?.trim()) throw new Error("A schedule needs a message to send.")
 
+    // Where the runs go is asked for outright, so it is a choice and not a
+    // default: one chat keeps an automation's history together, and a chat
+    // per run is a different thing that is easy to fall into. A chatId says
+    // it too, so a caller from before the choice was required still works.
+    if (!existing && input.newChat === undefined && !input.chatId) throw new Error(NEW_CHAT_REQUIRED)
+    if (input.newChat && input.chatId) {
+      throw new Error("chatId is for newChat: false. With newChat: true each run makes its own chat.")
+    }
+
     let target = existing?.target
     if (input.newChat) {
       const projectId = input.projectId ?? caller.projectId
       if (!this.store.getProject(projectId)) throw new Error(`Project ${projectId} not found. get_context lists the projects.`)
-      target = { kind: "new_chat", projectId }
-    } else if (input.chatId || !target) {
+      // Asked once, when the schedule starts making chats; a change to it
+      // keeps the answer unless it gives a new one.
+      const delegator = input.delegator ?? (target?.kind === "new_chat" ? target.delegator : undefined)
+      if (delegator === undefined) throw new Error(DELEGATOR_REQUIRED("set_schedule with newChat: true"))
+      if (delegator) this.checkCanDelegate(input.provider ?? existing?.provider ?? caller.provider)
+      target = { kind: "new_chat", projectId, delegator }
+    } else if (input.chatId || !target || (input.newChat === false && target.kind === "new_chat")) {
       target = { kind: "chat", chatId: this.requireChat(input.chatId ?? actorChatId).id }
+    } else if (input.delegator !== undefined && target.kind === "new_chat") {
+      if (input.delegator) this.checkCanDelegate(input.provider ?? existing?.provider ?? caller.provider)
+      target = { ...target, delegator: input.delegator }
     }
 
     // The message runs later with nobody to hold it to this chat's mode, so
@@ -1556,20 +1607,27 @@ export class ChatOrchestrator {
       const pending = this.store.getQueuedMessages(chat.id)
         .some((message) => message.source?.kind === "schedule" && message.source.scheduleId === schedule.id)
       if (pending) return { outcome: "skipped" }
-      const provider = schedule.provider ?? chat.provider ?? undefined
-      // Before the turn starts, like a parent's own message (`send`).
-      const arms = Boolean(schedule.reportsToParent && chat.parentChatId && !chat.reportOwed)
-      if (arms) await this.store.setReportOwed(chat.id, true)
+      const own = this.ownRun(chat)
+      const provider = schedule.provider ?? own.provider ?? undefined
+      const sameProvider = provider === own.provider
+      // A sub-chat reports every turn a schedule starts in it, as it reports
+      // the turns its parent asks for. Armed before the turn starts, like a
+      // parent's own message (`send`). One already owed stays as it is: the
+      // parent asked for that turn, and this one is reported with it. A run
+      // its parent asked for (`reportsToParent`) holds the parent as the rest
+      // of that work does; any other only wakes it (`reportScheduleId`).
+      const arms = Boolean(this.reportableParent(chat) && !chat.reportOwed)
+      if (arms) await this.store.setReportOwed(chat.id, true, schedule.reportsToParent ? undefined : { scheduleId: schedule.id })
       try {
         await this.commands.send({
           type: "chat.send",
           chatId: chat.id,
           content: schedule.content,
           provider,
-          model: schedule.model ?? (provider === chat.provider ? chat.lastModel : undefined),
-          effort: schedule.effort,
-          planMode: schedule.planMode ?? chat.planMode,
-          autoPlan: chat.autoPlan,
+          model: schedule.model ?? (sameProvider ? own.model : undefined),
+          effort: schedule.effort ?? (sameProvider && !schedule.model ? own.effort : undefined),
+          planMode: schedule.planMode ?? own.planMode,
+          autoPlan: own.autoPlan,
         }, { source })
       } catch (error) {
         if (arms) await this.store.setReportOwed(chat.id, false).catch(() => {})
@@ -1580,17 +1638,37 @@ export class ChatOrchestrator {
 
     if (!this.store.getProject(schedule.target.projectId)) return { outcome: "gone" }
     if (schedule.lastRunChatId && this.isLive(schedule.lastRunChatId)) return { outcome: "skipped" }
-    const chatId = (await this.commands.create(schedule.target.projectId)).result.chatId
+    // A sub-chat's work all goes up to its parent, so the chats its schedule
+    // makes are its sub-chats and report to it. They are listed all the same,
+    // as the instructions promise of a chat per run. A schedule the user or a
+    // top-level chat set makes chats of the user's own.
+    const creator = schedule.createdByChatId ? this.store.getChat(schedule.createdByChatId) : null
+    const parent = creator?.parentChatId && !creator.archivedAt ? creator : null
+    const chatId = (await this.commands.create(
+      schedule.target.projectId,
+      parent ? { createdByChatId: parent.id, parentChatId: parent.id } : undefined,
+      {
+        // A schedule from before the choice was asked follows Delegator mode, as the user's own chats do.
+        ...(schedule.target.delegator === undefined ? {} : { delegator: schedule.target.delegator }),
+        ...(parent ? { hidden: false } : {}),
+      },
+    )).result.chatId
     await this.commands.rename(chatId, schedule.name)
-    await this.commands.send({
-      type: "chat.send",
-      chatId,
-      content: schedule.content,
-      provider: schedule.provider,
-      model: schedule.model,
-      effort: schedule.effort,
-      planMode: schedule.planMode,
-    }, { source })
+    if (parent) await this.store.setReportOwed(chatId, true, { scheduleId: schedule.id })
+    try {
+      await this.commands.send({
+        type: "chat.send",
+        chatId,
+        content: schedule.content,
+        provider: schedule.provider,
+        model: schedule.model,
+        effort: schedule.effort,
+        planMode: schedule.planMode,
+      }, { source })
+    } catch (error) {
+      if (parent) await this.store.setReportOwed(chatId, false).catch(() => {})
+      throw error
+    }
     return { outcome: "sent", chatId }
   }
 
@@ -1598,7 +1676,6 @@ export class ChatOrchestrator {
 
   /** A chat ran out of turns. Reports it, and any ancestor it was holding up. */
   handleChatSettled(chatId: string) {
-    this.maybeNudge(chatId)
     // What a reported sub-chat was watched for is over. Its end is not a
     // turn's start: a provider about to answer it has not begun to, so the
     // watch runs on for as long as a closing report would wait.
@@ -1645,28 +1722,29 @@ export class ChatOrchestrator {
       }
     }
     if (owed && chat?.parentChatId) this.owedTurns.add(chatId)
-    // The turn that ended is the one before this one. It is reported, and its
-    // hand-offs settled, before this turn's are placed and could be counted in.
-    if (endedTurnOwed) void this.reportEndedTurn(chatId, (chat?.turnCount ?? 1) - 1)
-    if (chat) this.placeQueuedHandoffs(chat)
+    // The turn that ended is the one before this one.
+    if (endedTurnOwed) void this.reportEndedTurn(chatId)
     this.pushChatsAbove(chatId)
   }
 
   /**
-   * The chat stopped to ask the user something, or for plan approval. That
-   * ends no turn, so no report says it; a delegator's tickets hear it here,
-   * and its board, which puts them in Waiting on you, is pushed.
+   * A queued message is about to start a turn. One its parent sent owes the
+   * parent the result, as the send that queued it said (`send` arms the
+   * report then), but a stop releases that report while the message waits:
+   * stopping the parent, or the parent stopping this chat. The stop also
+   * holds the queue (`isQueuePaused`), so the message starts only when
+   * someone sends it on, and then the parent's work goes on and the parent
+   * hears how it ends.
+   *
+   * Only out of a held queue. One that drains on its own after a turn that
+   * was not stopped (an adopted chat's, under a parent that was) keeps the
+   * stop's word: the parent asked to hear nothing.
    */
-  handleWaitingForUser(chatId: string) {
+  async armReportForQueuedMessage(chatId: string, source: MessageSource | undefined) {
     const chat = this.store.getChat(chatId)
-    const parentChatId = chat?.parentChatId
-    if (!chat || !parentChatId || !this.tickets) return
-    // The tickets whose work is in this turn or before it, not those still queued.
-    const { tickets } = this.tickets.coveredBy(parentChatId, chatId, chat.turnCount ?? 0, { final: true, sending: this.sendingHandoffs })
-    void this.tickets.recordAsking(parentChatId, chatId, tickets).then(
-      () => this.push({ sidebar: true, chatIds: [parentChatId] }),
-      (error) => this.onError(`could not note on its tickets that chat ${chatId} is asking: ${errorMessage(error)}`),
-    )
+    if (!chat?.parentChatId || chat.reportOwed || chat.lastTurnOutcome !== "cancelled") return
+    if (source?.kind !== "agent" || source.chatId !== chat.parentChatId) return
+    await this.store.setReportOwed(chatId, true)
   }
 
   /**
@@ -1697,10 +1775,6 @@ export class ChatOrchestrator {
   handleChatStopped(chatId: string) {
     for (const child of this.childrenOf(chatId)) {
       this.forgetLaterTurn(child.id)
-      // No report comes back from any of them, so their hand-offs end here.
-      void this.tickets?.settle(chatId, child.id).catch((error) => {
-        this.onError(`could not settle the tickets of sub-chat ${child.id}: ${errorMessage(error)}`)
-      })
       if (child.adopted) {
         // Not this chat's to stop: its turn may be the user's. It only stops
         // owing a report, for the reason the others report nothing.
@@ -1742,6 +1816,8 @@ export class ChatOrchestrator {
         ...(status === "needs_input" ? { summary: "Waiting for your answer" } : {}),
         ...(running ? { stoppable: true } : {}),
         chatId: child.id,
+        // A stop of this chat leaves it running, so the stop button's count leaves it out.
+        ...(child.adopted ? { adopted: true as const } : {}),
       }
     })
     const running = activities.filter((activity) => activity.status === "running")
@@ -1798,10 +1874,11 @@ export class ChatOrchestrator {
       notices.push("<system-message>This is Kanna reporting on chats you started, not a message from the user. Carry on with what you were doing for the user.</system-message>")
     } else if (source?.kind === "schedule") {
       const schedule = this.store.getSchedule(source.scheduleId)
-      notices.push(`<system-message>This message was sent by the schedule "${schedule?.name ?? "unknown"}" (schedule id ${source.scheduleId}), not typed by the user just now.${agentNote}</system-message>`)
-    } else if (source?.kind === "ticket" && source.replyId) {
-      const notice = this.ticketReplyNotice(chatId, source.ticketId, source.replyId)
-      if (notice) notices.push(notice)
+      // The agent writes its last reply for whoever reads it, so it is told who does.
+      const chat = this.store.getChat(chatId)
+      const parent = chat?.reportOwed && chat.parentChatId ? this.store.getChat(chat.parentChatId) : null
+      const parentNote = parent ? ` Your final reply is sent to the Kanna chat "${parent.title}" (chat id ${parent.id}), the parent of this chat, when you finish.` : ""
+      notices.push(`<system-message>This message was sent by the schedule "${schedule?.name ?? "unknown"}" (schedule id ${source.scheduleId}), not typed by the user just now.${parentNote}${agentNote}</system-message>`)
     }
     // An adopted chat is listed only while a result from it is still to come.
     const running = this.childrenOf(chatId).filter((child) => this.isLive(child.id) && (!child.adopted || this.isReportDue(child)))
@@ -1812,23 +1889,17 @@ export class ChatOrchestrator {
         "Each one's result arrives here as a message when it finishes. Stop any you no longer need with cancel_chat.</system-message>",
       ].join("\n"))
     }
+    // Stopped, most often with this chat, with its messages from here still
+    // waiting. Nothing will come of them unless someone sends one on.
+    const paused = this.childrenOf(chatId).filter((child) => !child.adopted && this.isQueuePaused(child))
+    if (paused.length > 0) {
+      notices.push([
+        "<system-message>Chats you started that were stopped with messages still queued. Their queues are paused: nothing in them runs, and no result comes here, until one is sent with update_queued_message (send_now):",
+        ...paused.map((child) => `${child.title} (chat id ${child.id})`),
+        "</system-message>",
+      ].join("\n"))
+    }
     return notices
-  }
-
-  /**
-   * The header for the user's reply on a ticket: which ticket, how it stands
-   * now, its chats, and how to answer. Wire-only, like every notice here,
-   * so the stored prompt is just what the user wrote and goes to the harness
-   * as a chat message does, with a leading `/skill` still leading. Null for
-   * a ticket or reply no longer on the board.
-   */
-  private ticketReplyNotice(chatId: string, ticketId: string, replyId: string): string | null {
-    const ticket = this.tickets?.get(chatId, ticketId)
-    const reply = ticket?.replies.find((candidate) => candidate.id === replyId)
-    if (!this.tickets || !ticket || !reply) return null
-    // A reply on a Done ticket reopens it in the same moment it lands.
-    const reopened = ticket.history.some((event) => event.kind === "reopened" && event.cause === "user_reply" && event.createdAt === reply.createdAt)
-    return buildTicketReplyHeader(this.tickets.summary(ticket), reopened)
   }
 
   // ── Reports ────────────────────────────────────────────────────────────
@@ -1858,7 +1929,7 @@ export class ChatOrchestrator {
    * The reply goes whole, up to `REPORT_TEXT_LIMIT`. `replyReported` is a
    * close-out after an interim report that already carried the same reply.
    */
-  private buildSection(parentChatId: string, chat: ChatRecord, options?: { replyReported?: boolean; tickets?: readonly TicketRecord[] }): ReportSection {
+  private buildSection(parentChatId: string, chat: ChatRecord, options?: { replyReported?: boolean }): ReportSection {
     // Adopted by another chat since this report was owed. The result goes
     // there now, so this parent gets the news instead, in the same shape.
     const adopter = chat.parentChatId && chat.parentChatId !== parentChatId ? this.store.getChat(chat.parentChatId) : null
@@ -1867,13 +1938,6 @@ export class ChatOrchestrator {
     }
     const outcome = this.outcomeOf(chat)
     const lines = [`Sub-chat ${outcome.status}: [${chat.title}](${chatLink(chat.id)}) (chat id ${chat.id})`]
-    // A delegator's: the tickets of the hand-offs the reported turns handled
-    // (`TicketBoard.coveredBy`). Second, so
-    // the status line stays first for the clients that read it.
-    const awaiting = options?.tickets ?? []
-    const tickets = ticketReportLine(awaiting)
-    if (tickets) lines.push(tickets)
-    const ticketIds = awaiting.length ? { ticketIds: awaiting.map((ticket) => ticket.id) } : {}
     const interim = this.interimNote(chat, outcome.status)
     if (interim) lines.push(interim)
     // Not waiting on anything, so this is its answer. What it left running
@@ -1888,13 +1952,18 @@ export class ChatOrchestrator {
     for (const schedule of this.followUpSchedules(chat.id)) {
       lines.push(`It set itself the schedule "${schedule.name}", which next runs at ${iso(schedule.nextRunAt!)}. The turn each run starts is reported here too.`)
     }
+    // A report the parent did not ask for. Without this it reads as an answer to its last message.
+    if (chat.reportScheduleId) {
+      const schedule = this.store.getSchedule(chat.reportScheduleId)
+      lines.push(`The schedule "${schedule?.name ?? "unknown"}" (schedule id ${chat.reportScheduleId}) started this turn, not a message from you. A later run's report is left out while one from this chat still waits here unread. read_chat reads every run.`)
+    }
     if (outcome.cut && !options?.replyReported) {
       const { index, textOffset, totalChars } = outcome.cut
       lines.push(`Its reply is ${totalChars.toLocaleString("en-US")} characters, more than a report carries, so only the first ${REPORT_TEXT_LIMIT.toLocaleString("en-US")} are below. read_chat reads the rest: ${JSON.stringify({ chatId: chat.id, after: index - 1, textOffset })}.`)
     }
     const header = `<system-message>\n${lines.join("\n")}\n</system-message>`
-    if (!outcome.finalMessage || options?.replyReported) return { header, ...ticketIds }
-    return { header, reply: outcome.finalMessage, ...ticketIds }
+    if (!outcome.finalMessage || options?.replyReported) return { header }
+    return { header, reply: outcome.finalMessage }
   }
 
   /**
@@ -1969,11 +2038,9 @@ export class ChatOrchestrator {
       this.cancelCloseOut(chatId)
     }
     const parentChatId = chat.parentChatId
-    // Every turn up to the last has ended, so this report covers their
-    // hand-offs. Only a last word settles them: an interim one names them.
-    const covered = this.tickets?.coveredBy(parentChatId, chatId, chat.turnCount ?? 0, { final: !waiting, sending: this.sendingHandoffs })
     // Written now, from the turn that earned it, before anything can change.
-    const section = this.buildSection(parentChatId, chat, { replyReported: chat.reportedThrough === through, tickets: covered?.tickets })
+    const section = this.buildSection(parentChatId, chat, { replyReported: chat.reportedThrough === through })
+    const scheduled = Boolean(chat.reportScheduleId)
     // This report covers the turn that ended last. See `owedTurns`.
     this.owedTurns.delete(chatId)
     this.reporting.add(chatId)
@@ -1984,14 +2051,8 @@ export class ChatOrchestrator {
       } else {
         await this.store.setReportOwed(chatId, false)
         this.watchForLaterTurn(chatId)
-        // Its last word, so the tickets its turns worked for hear how it
-        // ended and those hand-offs are done. An interim report is neither.
-        if (covered) {
-          await this.tickets?.recordReport(parentChatId, chatId, status === "failed" ? "chat_failed" : "chat_finished", covered)
-            .catch((error) => this.onError(`could not record sub-chat ${chatId}'s report on its tickets: ${errorMessage(error)}`))
-        }
       }
-      await this.deliverInTurn(parentChatId, chatId, section)
+      await this.deliverInTurn(parentChatId, chatId, section, { scheduled })
     } catch (error) {
       this.onError(`could not report sub-chat ${chatId} to its parent: ${errorMessage(error)}`)
     } finally {
@@ -2016,25 +2077,19 @@ export class ChatOrchestrator {
    * turn's reply. A turn that was stopped is not reported: whoever stopped
    * it knows, and a steer's new turn carries the same work on.
    */
-  private async reportEndedTurn(chatId: string, endedTurn: number) {
+  private async reportEndedTurn(chatId: string) {
     const chat = this.store.getChat(chatId)
     if (!chat?.reportOwed || !chat.parentChatId || this.reporting.has(chatId)) return
     if (chat.lastTurnOutcome === "cancelled") return
     const through = chat.lastTurnEndedAt ?? 0
     if (chat.reportedThrough === through) return
     const parentChatId = chat.parentChatId
-    // The ended turn's reply is its whole answer to the hand-offs it took,
-    // so they settle now, though the chat goes on with the next one's.
-    const covered = this.tickets?.coveredBy(parentChatId, chatId, endedTurn)
-    const section = this.buildSection(parentChatId, chat, { tickets: covered?.tickets })
+    const section = this.buildSection(parentChatId, chat)
+    const scheduled = Boolean(chat.reportScheduleId)
     this.reporting.add(chatId)
     try {
       await this.store.setReportedThrough(chatId, through)
-      if (covered) {
-        await this.tickets?.recordReport(parentChatId, chatId, chat.lastTurnOutcome === "failed" ? "chat_failed" : "chat_finished", covered)
-          .catch((error) => this.onError(`could not record sub-chat ${chatId}'s report on its tickets: ${errorMessage(error)}`))
-      }
-      await this.deliverInTurn(parentChatId, chatId, section)
+      await this.deliverInTurn(parentChatId, chatId, section, { scheduled })
     } catch (error) {
       this.onError(`could not report sub-chat ${chatId} to its parent: ${errorMessage(error)}`)
     } finally {
@@ -2091,9 +2146,9 @@ export class ChatOrchestrator {
    * One delivery at a time per parent: two sub-chats finishing together would
    * each miss the other's report in the queue and send two.
    */
-  private deliverInTurn(parentChatId: string, chatId: string, section: ReportSection) {
+  private deliverInTurn(parentChatId: string, chatId: string, section: ReportSection, options?: { scheduled?: boolean }) {
     const previous = this.deliveries.get(parentChatId) ?? Promise.resolve()
-    const delivery = previous.then(() => this.deliverReport(parentChatId, chatId, section))
+    const delivery = previous.then(() => this.deliverReport(parentChatId, chatId, section, options))
     const tail = delivery.catch(() => {})
     this.deliveries.set(parentChatId, tail)
     void tail.then(() => {
@@ -2102,293 +2157,47 @@ export class ChatOrchestrator {
     return delivery
   }
 
-  private async deliverReport(parentChatId: string, chatId: string, section: ReportSection) {
+  /**
+   * `scheduled`: the report of a turn a schedule started (`reportScheduleId`).
+   * One that finds a report from the same chat still unread in the parent's
+   * queue is dropped. The parent reads one result from that chat per turn of
+   * its own, and a schedule that runs every few minutes against a parent
+   * busy for an hour would otherwise heap a section per run into its next
+   * message. The section says so, and read_chat reads the runs left out.
+   */
+  private async deliverReport(parentChatId: string, chatId: string, section: ReportSection, options?: { scheduled?: boolean }) {
     const parent = this.store.getChat(parentChatId)
     // A report to a chat the user put away would bring it back uninvited.
     if (!parent || parent.archivedAt) return
     let chatIds = [chatId]
     let before = ""
-    let tickets: Record<string, string[]> = section.ticketIds ? { [chatId]: section.ticketIds } : {}
     const waiting = this.store.getQueuedMessages(parent.id).find((message) => message.source?.kind === "report")
+    if (options?.scheduled && waiting?.source?.kind === "report" && waiting.source.chatIds.includes(chatId)) return
     if (waiting?.source?.kind === "report") {
       // Added to, not rewritten: what it already says is a reply of its own,
       // and a sub-chat that reports again before the parent reads it would
       // otherwise lose the earlier one.
       const merged = [...new Set([...waiting.source.chatIds, chatId])]
-      const mergedTickets = { ...waiting.source.tickets }
-      if (section.ticketIds) mergedTickets[chatId] = [...new Set([...(mergedTickets[chatId] ?? []), ...section.ticketIds])]
       // If it is gone by now the parent's turn ended and took it, and those
       // results are already delivered.
       await this.store.removeQueuedMessage(parent.id, waiting.id).then(() => {
         chatIds = merged
         before = waiting.content
-        tickets = mergedTickets
       }, () => {})
     }
+    // The parent carries on as it was running, same model and mode, unless
+    // settings were staged for its next turn.
+    const own = this.ownRun(parent)
     await this.commands.send({
       type: "chat.send",
       chatId: parent.id,
       content: appendReportSection(before, section),
-      // The parent carries on as it was running: same model and mode.
-      provider: parent.provider ?? undefined,
-      model: parent.lastModel,
-      planMode: parent.planMode,
-      autoPlan: parent.autoPlan,
-    }, { source: { kind: "report", chatIds, ...(Object.keys(tickets).length ? { tickets } : {}) } })
+      provider: own.provider ?? undefined,
+      model: own.model,
+      effort: own.effort,
+      planMode: own.planMode,
+      autoPlan: own.autoPlan,
+    }, { source: { kind: "report", chatIds } })
     this.push({ sidebar: true, chatIds: [parent.id] })
-  }
-
-  // ── Tickets ────────────────────────────────────────────────────────────
-  //
-  // A delegator's board (`shared/tickets.ts`, `ticket-board.ts`). The board
-  // is a layer over the delegator's chat: its transcript is unchanged, and
-  // only `reply_to_ticket` (and the media tools given a ticketId) write on a
-  // ticket. Hand-offs, reports and the user's replies are recorded here.
-
-  /** How a chat stands, as a ticket shows it. Undefined for a chat that is gone. */
-  ticketChatInfo(chatId: string): TicketChatInfo | undefined {
-    const chat = this.store.getChat(chatId)
-    if (!chat || chat.deletedAt) return undefined
-    const status = this.statusOf(chat)
-    const state: TicketChatState = status === "needs_input"
-      ? "waiting_on_you"
-      : isStillGoing(status)
-        ? "working"
-        : status === "failed"
-          ? "failed"
-          : status === "cancelled"
-            ? "stopped"
-            : "finished"
-    return { chatId: chat.id, title: chat.title, state }
-  }
-
-  private requireBoard(actorChatId: string): TicketBoard {
-    if (!this.tickets) throw new Error("Tickets are not available in this session.")
-    if (!this.requireChat(actorChatId).delegator) {
-      throw new Error("Tickets belong to delegator chats, and this chat is not one.")
-    }
-    return this.tickets
-  }
-
-  /**
-   * The ticket a hand-off from this chat is for. Every hand-off from a
-   * delegator names one; from any other chat the choice is ignored. Checked
-   * before anything is created or sent, so a bad choice changes nothing.
-   */
-  private chooseTicket(caller: ChatRecord, input: TicketChoice): TicketTarget | null {
-    if (!caller.delegator || !this.tickets) return null
-    if (input.ticketId && input.ticket) {
-      throw new Error("Pass ticketId or ticket, not both: ticketId hands work on an existing ticket, ticket creates one.")
-    }
-    if (input.ticketId) return { ticket: this.tickets.require(caller.id, input.ticketId) }
-    if (input.ticket) {
-      if (!input.ticket.title?.trim()) throw new Error("ticket needs a title.")
-      return { create: input.ticket }
-    }
-    throw new Error("This chat is a delegator, so every hand-off names a ticket. Pass ticketId to hand on work for an existing ticket (list_tickets shows them), or ticket: { title, body } to create one in the same call.")
-  }
-
-  /** Mints the hand-off, creating its ticket first when the choice was a new one. */
-  private async startHandoff(actorChatId: string, target: TicketTarget, childChatId: string, options?: { outstanding?: boolean }) {
-    const board = this.tickets!
-    const ticket = "ticket" in target ? target.ticket : await board.create(actorChatId, target.create)
-    const { delegationId, reopened } = await board.handoff(actorChatId, ticket.id, childChatId, options)
-    this.push({ sidebar: true, chatIds: [actorChatId] })
-    return { ticket, delegationId, reopened }
-  }
-
-  /**
-   * When a delegator's turns run out: one hidden message about tickets that
-   * got a user reply or a final report it neither wrote on nor handed work
-   * from. The ledger is cleared as it is read, so the nudge's own turn
-   * cannot earn another one for the same news.
-   *
-   * Not while more is about to arrive (a queued message, a report being
-   * delivered): the round is not over. Not after the user stopped it: a
-   * nudge would start it again.
-   */
-  private maybeNudge(chatId: string) {
-    const board = this.tickets
-    if (!board) return
-    const chat = this.store.getChat(chatId)
-    if (!chat?.delegator || chat.deletedAt || chat.archivedAt || chat.lastTurnOutcome === "cancelled") {
-      board.forgetNews(chatId)
-      return
-    }
-    if (this.hasTurnInFlight(chat) || this.deliveries.has(chatId)) return
-    if (this.childrenOf(chatId).some((child) => this.reporting.has(child.id))) return
-    const unanswered = board.takeUnanswered(chatId)
-    if (unanswered.length === 0) return
-    const content = buildTicketNudge(unanswered, (id) => this.store.getChat(id)?.title ?? id)
-    void this.commands.send({
-      type: "chat.send",
-      chatId,
-      content,
-      provider: chat.provider ?? undefined,
-      model: chat.lastModel,
-      planMode: chat.planMode,
-      autoPlan: chat.autoPlan,
-    }, { source: { kind: "ticket_nudge", ticketIds: unanswered.map(({ ticket }) => ticket.id) } }).then(
-      () => this.push({ sidebar: true, chatIds: [chatId] }),
-      (error) => this.onError(`could not nudge delegator ${chatId} about its tickets: ${errorMessage(error)}`),
-    )
-  }
-
-  /**
-   * A message for the delegator from the ticket pane: steered into a turn
-   * that is running, so it is read now, and queued behind one parked on a
-   * question, which a steer would throw away.
-   */
-  private async tellDelegator(chat: ChatRecord, content: string, source: MessageSource, attachments?: ChatAttachment[], settings: TurnSettings = {}) {
-    // What the delegator last ran with, under what the user's composer chose:
-    // a reply typed in the ticket's composer, which is the delegator's own,
-    // runs as a message typed in the chat would.
-    const run = {
-      provider: settings.provider ?? chat.provider ?? undefined,
-      model: settings.model ?? chat.lastModel,
-      ...(settings.modelOptions ? { modelOptions: settings.modelOptions } : {}),
-      planMode: settings.planMode ?? chat.planMode,
-      autoPlan: settings.autoPlan ?? chat.autoPlan,
-    }
-    const parked = this.agent.getActiveStatuses().get(chat.id) === "waiting_for_user"
-    if (this.agent.isBusy(chat.id) && !parked) {
-      try {
-        await this.commands.enqueue({ type: "message.enqueue", chatId: chat.id, content, attachments, ...run, steer: true }, { source })
-      } catch (error) {
-        // The message is queued; it only failed to cut in. It runs next.
-        this.onError(`could not steer a ticket message into delegator ${chat.id}: ${errorMessage(error)}`)
-      }
-      return
-    }
-    await this.commands.send({ type: "chat.send", chatId: chat.id, content, attachments, ...run }, { source })
-  }
-
-  // Reads for the snapshots.
-
-  /** The board on a delegator's chat snapshot. Null for any other chat. */
-  ticketBoard(chatId: string): { tickets: ReturnType<TicketBoard["summaries"]>; ticketAttention: number; untrackedChatIds: string[]; readDoneTotal: number } | null {
-    const chat = this.store.getChat(chatId)
-    if (!this.tickets || !chat?.delegator) return null
-    const all = this.tickets.summaries(chatId)
-    const children = this.childrenOf(chatId).map((child) => child.id)
-    // Capped to the latest read Done tickets (`snapshotTickets`). The count
-    // is of all of them: what waits on the user is never what is cut.
-    const { tickets, readDoneTotal } = snapshotTickets(all)
-    return {
-      tickets,
-      ticketAttention: ticketAttentionCount(all),
-      untrackedChatIds: this.tickets.untracked(chatId, children),
-      readDoneTotal,
-    }
-  }
-
-  ticketDetail(chatId: string, ticketId: string) {
-    return this.tickets?.detail(chatId, ticketId) ?? null
-  }
-
-  /** Every delegator's count for the compass button, those above zero only. For the sidebar. */
-  ticketAttentionByChat(): Map<string, number> {
-    const counts = new Map<string, number>()
-    if (!this.tickets) return counts
-    for (const chat of this.store.state.chatsById.values()) {
-      if (!chat.delegator || chat.deletedAt || !this.tickets.hasBoard(chat.id)) continue
-      const count = this.tickets.attention(chat.id)
-      if (count > 0) counts.set(chat.id, count)
-    }
-    return counts
-  }
-
-  // The user's commands, from the ticket pane. The router pushes what they
-  // change, after its ack.
-
-  /** Stores the reply and sends it to the delegator. See `MessageSource` kind `ticket`. */
-  async replyToTicketAsUser(input: { chatId: string; ticketId: string; text: string; attachments?: ChatAttachment[] } & TurnSettings) {
-    const board = this.requireBoard(input.chatId)
-    const chat = this.requireChat(input.chatId)
-    const ticket = board.require(chat.id, input.ticketId)
-    const reply = await board.reply(chat.id, ticket.id, { author: "user", text: input.text, attachments: input.attachments })
-    // Only what the user wrote, as any message they send: the ticket's header
-    // goes on the wire behind it (`ticketReplyNotice`), so the prompt is a
-    // chat message in every respect, slash commands and skills included.
-    const { provider, model, modelOptions, planMode, autoPlan } = input
-    await this.tellDelegator(chat, reply.text, { kind: "ticket", ticketId: ticket.id, number: ticket.number, title: ticket.title, replyId: reply.id }, input.attachments, { provider, model, modelOptions, planMode, autoPlan })
-    return { replyId: reply.id }
-  }
-
-  /** Close or reopen. A reopen is the delegator's to act on; a close is not. */
-  async setTicketStatusAsUser(input: { chatId: string; ticketId: string; status: "done" | "open" }) {
-    const board = this.requireBoard(input.chatId)
-    const chat = this.requireChat(input.chatId)
-    const ticket = board.require(chat.id, input.ticketId)
-    const changed = await board.setStatus(chat.id, ticket.id, input.status, "user")
-    if (changed && input.status === "open") {
-      await this.tellDelegator(chat, buildTicketReopenMessage(board.summary(ticket)), {
-        kind: "ticket", ticketId: ticket.id, number: ticket.number, title: ticket.title, reopened: true,
-      })
-    }
-  }
-
-  async setTicketReadAsUser(input: { chatId: string; ticketId: string; read: boolean }) {
-    const board = this.requireBoard(input.chatId)
-    if (input.read) await board.markRead(input.chatId, input.ticketId)
-    else await board.markUnread(input.chatId, input.ticketId)
-  }
-
-  // The delegator's tools.
-
-  async createTicket(actorChatId: string, input: { title: string; body?: string }) {
-    const board = this.requireBoard(actorChatId)
-    const ticket = await board.create(actorChatId, input)
-    this.push({ sidebar: true, chatIds: [actorChatId] })
-    return { ticketId: ticket.id, number: ticket.number, link: ticketLinkPath(actorChatId, ticket.id) }
-  }
-
-  async updateTicket(actorChatId: string, input: { ticketId: string; title?: string; body?: string; status?: "done" | "open" }) {
-    const board = this.requireBoard(actorChatId)
-    const ticket = board.require(actorChatId, input.ticketId)
-    await board.edit(actorChatId, ticket.id, { title: input.title, body: input.body })
-    if (input.status) await board.setStatus(actorChatId, ticket.id, input.status, "delegator")
-    this.push({ sidebar: true, chatIds: [actorChatId] })
-    return agentTicketSummary(board.summary(ticket))
-  }
-
-  /**
-   * The delegator's reply. Posting on a ticket that still waits on the user
-   * for an earlier question returns `note` saying so: a delegator once left a
-   * ticket in Waiting on you under a status post, and the user could not find
-   * what they were being asked.
-   */
-  async replyToTicket(actorChatId: string, input: { ticketId: string; text: string; asksUser?: boolean; artifacts?: TicketArtifact[] }) {
-    const board = this.requireBoard(actorChatId)
-    const reply = await board.reply(actorChatId, input.ticketId, {
-      author: "delegator",
-      text: input.text,
-      asksUser: input.asksUser,
-      artifacts: input.artifacts,
-    })
-    this.push({ sidebar: true, chatIds: [actorChatId] })
-    const ticket = board.require(actorChatId, input.ticketId)
-    const question = input.asksUser === undefined && ticket.asksUser ? [...ticket.replies].reverse().find((candidate) => candidate.asksUser) : undefined
-    return { replyId: reply.id, ...(question ? { note: stillAskingNote(ticket, question) } : {}) }
-  }
-
-  /** Throws unless the actor is a delegator with this ticket. The media tools check before they store anything. */
-  checkTicket(actorChatId: string, ticketId: string) {
-    this.requireBoard(actorChatId).require(actorChatId, ticketId)
-  }
-
-  readTicket(actorChatId: string, ticketId: string) {
-    const board = this.requireBoard(actorChatId)
-    const ticket = board.require(actorChatId, ticketId)
-    return agentTicketDetail(board.detail(actorChatId, ticket.id)!, (id) => this.store.getChat(id)?.title ?? id)
-  }
-
-  listTickets(actorChatId: string, input: { status?: TicketState | "open"; limit?: number }) {
-    const board = this.requireBoard(actorChatId)
-    const matching = board.summaries(actorChatId)
-      .filter((ticket) => !input.status || (input.status === "open" ? ticket.state !== "done" : ticket.state === input.status))
-      .sort(compareTicketsByActivity)
-    const limit = input.limit ?? 50
-    return { total: matching.length, tickets: matching.slice(0, limit).map(agentTicketSummary) }
   }
 }

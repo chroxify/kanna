@@ -5,8 +5,8 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { TranscriptEntry } from "../shared/types"
 import type { SnapshotFile } from "./events"
-import { EventStore } from "./event-store"
-import { deriveLocalProjectsSnapshot } from "./read-models"
+import { EventStore, forkPointOf } from "./event-store"
+import { deriveLocalProjectsSnapshot, deriveSidebarData } from "./read-models"
 
 const originalRuntimeProfile = process.env.KANNA_RUNTIME_PROFILE
 const tempDirs: string[] = []
@@ -250,6 +250,91 @@ describe("EventStore", () => {
     const reloaded = new EventStore(dataDir)
     await reloaded.initialize()
     expect(reloaded.getChat(chat.id)?.unread).toBe(true)
+  })
+
+  test("a sub-chat is never unread, and its parent still is", async () => {
+    const dataDir = await createTempDataDir()
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    const project = await store.openProject("/tmp/project")
+    const parent = await store.createChat(project.id)
+    const hidden = await store.createChat(project.id, { parentChatId: parent.id, createdByChatId: parent.id })
+    const listed = await store.createChat(project.id, { parentChatId: parent.id, createdByChatId: parent.id }, { hidden: false })
+
+    for (const chat of [parent, hidden, listed]) await store.recordTurnFinished(chat.id)
+    await store.recordTurnFailed(hidden.id, "boom")
+    expect(store.getChat(parent.id)?.unread).toBe(true)
+    expect(store.getChat(hidden.id)?.unread).toBe(false)
+    // Listed or not, an agent started it, and its parent reports for it.
+    expect(store.getChat(listed.id)?.unread).toBe(false)
+    // What the sidebar rows carry, and so every dot and count drawn from them.
+    const rows = deriveSidebarData(store.state, new Map()).projectGroups.flatMap((group) => group.chats)
+    expect(rows.filter((row) => row.unread).map((row) => row.chatId)).toEqual([parent.id])
+
+    // Nothing to mark read, so nothing is written.
+    const log = await readFile(join(dataDir, "chats.jsonl"), "utf8")
+    await store.setChatReadState(hidden.id, false)
+    expect(await readFile(join(dataDir, "chats.jsonl"), "utf8")).toBe(log)
+  })
+
+  test("an adopted chat keeps its unread mark while it is listed, and loses it hidden", async () => {
+    const dataDir = await createTempDataDir()
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    const project = await store.openProject("/tmp/project")
+    const delegator = await store.createChat(project.id)
+    const mine = await store.createChat(project.id)
+
+    await store.recordTurnFinished(mine.id)
+    await store.setChatParent(mine.id, { parentChatId: delegator.id, adopted: true })
+    expect(store.getChat(mine.id)?.unread).toBe(true)
+    await store.setChatReadState(mine.id, false)
+    await store.recordTurnFinished(mine.id)
+    expect(store.getChat(mine.id)?.unread).toBe(true)
+
+    // Hidden (`showInSidebar: false`), it is shown with its parent like any sub-chat.
+    await store.setChatHidden(mine.id, true)
+    expect(store.getChat(mine.id)?.unread).toBe(false)
+    await store.recordTurnFinished(mine.id)
+    expect(store.getChat(mine.id)?.unread).toBe(false)
+
+    // Listed again, it starts unmarked and turns unread from its next turn on.
+    await store.setChatHidden(mine.id, false)
+    expect(store.getChat(mine.id)?.unread).toBe(false)
+    await store.recordTurnFinished(mine.id)
+    expect(store.getChat(mine.id)?.unread).toBe(true)
+  })
+
+  test("a chat becoming a sub-chat loses its mark, and one detached behaves normally again", async () => {
+    const dataDir = await createTempDataDir()
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    const project = await store.openProject("/tmp/project")
+    const parent = await store.createChat(project.id)
+    const chat = await store.createChat(project.id)
+
+    await store.recordTurnFinished(chat.id)
+    await store.setChatParent(chat.id, { parentChatId: parent.id, adopted: false })
+    expect(store.getChat(chat.id)?.unread).toBe(false)
+
+    await store.setChatParent(chat.id, null)
+    expect(store.getChat(chat.id)?.unread).toBe(false)
+    await store.recordTurnFinished(chat.id)
+    expect(store.getChat(chat.id)?.unread).toBe(true)
+  })
+
+  test("a sub-chat's unread mark in an older log is dropped on replay", async () => {
+    const dataDir = await createTempDataDir()
+    const line = (event: Record<string, unknown>) => `${JSON.stringify({ v: 2, ...event })}\n`
+    await writeFile(join(dataDir, "projects.jsonl"), line({ type: "project_opened", timestamp: 1, projectId: "p", localPath: dataDir, title: "P" }))
+    await writeFile(join(dataDir, "chats.jsonl"), [
+      line({ type: "chat_created", timestamp: 2, chatId: "parent", projectId: "p", title: "parent" }),
+      line({ type: "chat_created", timestamp: 3, chatId: "child", projectId: "p", title: "child", parentChatId: "parent", hidden: true }),
+      line({ type: "chat_read_state_set", timestamp: 4, chatId: "child", unread: true }),
+    ].join(""))
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    expect(store.getChat("child")?.unread).toBe(false)
   })
 
   test("stores and resolves a read anchor across restart", async () => {
@@ -939,6 +1024,107 @@ describe("EventStore", () => {
     const reloaded = new EventStore(dataDir)
     await reloaded.initialize()
     expect(reloaded.getMessages(forked.id)).toHaveLength(3)
+  })
+
+  test("a fork records where its copied history ends, and a fork made before that derives it", async () => {
+    const dataDir = await createTempDataDir()
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    const project = await store.openProject("/tmp/project")
+    const source = await store.createChat(project.id)
+    await store.setChatProvider(source.id, "claude")
+    await store.setSessionToken(source.id, "session-1")
+    await store.recordTurnStarted(source.id)
+    await store.appendMessage(source.id, entry("user_prompt", 1_000, { content: "analyze this" }))
+    await store.appendMessage(source.id, entry("assistant_text", 2_000, { text: "analysis done" }))
+    await store.appendMessage(source.id, entry("result", 3_000, { result: "ok", durationMs: 5 }))
+    await store.recordTurnFinished(source.id)
+    // A turn still running, which a mid-turn fork leaves behind.
+    await store.recordTurnStarted(source.id)
+    await store.appendMessage(source.id, entry("user_prompt", 4_000, { content: "now refactor it" }))
+
+    const forked = await store.forkChat(source.id, { atLastCompletedTurn: true })
+    expect(store.getChat(forked.id)?.forkedEntryCount).toBe(3)
+    await store.appendMessage(forked.id, entry("user_prompt", forked.createdAt + 1, { content: "the fork's own" }))
+    expect(store.getClientTranscript(forked.id).forkEntryCount).toBe(3)
+    // A window that starts past the boundary still says where it is.
+    expect(store.getClientTranscript(forked.id, 3).forkEntryCount).toBe(3)
+    expect(store.getClientTranscript(source.id)).not.toHaveProperty("forkEntryCount")
+
+    const reloaded = new EventStore(dataDir)
+    await reloaded.initialize()
+    expect(reloaded.getChat(forked.id)?.forkedEntryCount).toBe(3)
+
+    // A fork made before the count was recorded: what was written before the
+    // fork existed is the copy.
+    delete reloaded.state.chatsById.get(forked.id)!.forkedEntryCount
+    expect(reloaded.getClientTranscript(forked.id).forkEntryCount).toBe(3)
+  })
+
+  test("a fork records where it branches off the source's session, and later turns of the source do not move it", async () => {
+    const dataDir = await createTempDataDir()
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    const project = await store.openProject("/tmp/project")
+    const source = await store.createChat(project.id)
+    await store.setChatProvider(source.id, "claude")
+    await store.setSessionToken(source.id, "session-1")
+    const chain = (kind: "assistant_text" | "result" | "user_prompt", at: number, messageId: string, extra: Record<string, unknown> = {}) => ({ ...entry(kind, at, extra), messageId, ...extra })
+
+    // A turn that finished: its last message on the chain is "u2". A subagent's
+    // message and the turn's result come after it, and neither is a fork point.
+    await store.recordTurnStarted(source.id)
+    await store.appendMessage(source.id, entry("user_prompt", 1_000, { content: "analyze this" }))
+    await store.appendMessage(source.id, chain("assistant_text", 2_000, "u1", { text: "looking" }))
+    await store.appendMessage(source.id, chain("assistant_text", 2_500, "u2", { text: "analysis done" }))
+    await store.appendMessage(source.id, { ...chain("assistant_text", 2_600, "sub-1", { text: "subagent" }), parentToolUseId: "tool-1" } as TranscriptEntry)
+    await store.appendMessage(source.id, chain("result", 3_000, "r1", { result: "ok" }))
+    await store.recordTurnFinished(source.id)
+    // One still running when the fork is made.
+    await store.recordTurnStarted(source.id)
+    await store.appendMessage(source.id, entry("user_prompt", 4_000, { content: "now refactor it" }))
+    await store.appendMessage(source.id, chain("assistant_text", 5_000, "u3", { text: "starting the refactor" }))
+
+    const forked = await store.forkChat(source.id, { atLastCompletedTurn: true })
+    expect(store.getChat(forked.id)).toMatchObject({ pendingForkSessionToken: "session-1", pendingForkAt: "u2" })
+
+    // The source finishes that turn and runs another before the fork's first.
+    await store.appendMessage(source.id, chain("assistant_text", 6_000, "u4", { text: "refactored" }))
+    await store.appendMessage(source.id, chain("result", 6_500, "r2", { result: "ok" }))
+    await store.recordTurnFinished(source.id)
+    expect(store.getChat(forked.id)?.pendingForkAt).toBe("u2")
+
+    // It holds across a restart, and goes with the token once the fork has run.
+    const reloaded = new EventStore(dataDir)
+    await reloaded.initialize()
+    expect(reloaded.getChat(forked.id)?.pendingForkAt).toBe("u2")
+    await reloaded.setPendingForkSessionToken(forked.id, null)
+    expect(reloaded.getChat(forked.id)).toMatchObject({ pendingForkSessionToken: null, pendingForkAt: null })
+  })
+
+  test("the fork point is the provider's: Claude's last chain message, Codex's last turn", () => {
+    const at = (kind: "assistant_text" | "result", messageId: string, extra: Record<string, unknown> = {}) => ({ ...entry(kind, 1, extra), messageId, ...extra }) as TranscriptEntry
+    const entries = [at("assistant_text", "a1"), at("result", "turn-1"), at("assistant_text", "a2"), { ...at("assistant_text", "sub"), parentToolUseId: "t" } as TranscriptEntry, at("result", "turn-2")]
+    expect(forkPointOf("claude", entries)).toBe("a2")
+    expect(forkPointOf("codex", entries)).toBe("turn-2")
+    expect(forkPointOf("pi", entries)).toBeNull()
+    // Turns recorded before ids were kept: none, and the fork copies the session whole, as it did.
+    expect(forkPointOf("claude", [entry("assistant_text", 1)])).toBeNull()
+  })
+
+  test("a delegator's fork is a delegator; an ordinary chat's is not", async () => {
+    const dataDir = await createTempDataDir()
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    const project = await store.openProject("/tmp/project")
+    const delegator = await store.createChat(project.id, undefined, { delegator: true })
+    const plain = await store.createChat(project.id)
+    for (const chat of [delegator, plain]) {
+      await store.setChatProvider(chat.id, "claude")
+      await store.setSessionToken(chat.id, `session-${chat.id}`)
+    }
+    expect((await store.forkChat(delegator.id)).delegator).toBe(true)
+    expect(await store.forkChat(plain.id)).not.toHaveProperty("delegator")
   })
 
   test("refuses a mid-turn fork when no turn has completed yet", async () => {
@@ -1903,5 +2089,71 @@ describe("chat pins", () => {
     expect(store.getChat(chat.id)!.pinnedAt).toBeUndefined()
     await store.unarchiveChat(chat.id)
     expect(store.getChat(chat.id)!.pinnedAt).toBeUndefined()
+  })
+})
+
+describe("sidebar visibility", () => {
+  test("a data dir from before the field gets it once, from the parent rule", async () => {
+    const dataDir = await createTempDataDir()
+    const line = (event: Record<string, unknown>) => `${JSON.stringify({ v: 2, ...event })}\n`
+    await writeFile(join(dataDir, "projects.jsonl"), line({ type: "project_opened", timestamp: 1, projectId: "p", localPath: dataDir, title: "P" }))
+    const created = (chatId: string, timestamp: number, parentChatId?: string) =>
+      line({ type: "chat_created", timestamp, chatId, projectId: "p", title: chatId, ...(parentChatId ? { parentChatId } : {}) })
+    await writeFile(join(dataDir, "chats.jsonl"), [
+      created("mine", 2),
+      created("child", 3, "mine"),
+      created("adopted", 4),
+      line({ type: "chat_parent_set", timestamp: 5, chatId: "adopted", parentChatId: "mine", adopted: true }),
+      // Born a sub-chat, adopted by another since: listed.
+      created("born-then-adopted", 6, "mine"),
+      line({ type: "chat_parent_set", timestamp: 7, chatId: "born-then-adopted", parentChatId: "adopted", adopted: true }),
+      // Adopted, then put back under the parent that started it by a failed adopt: hidden.
+      created("put-back", 8, "mine"),
+      line({ type: "chat_parent_set", timestamp: 9, chatId: "put-back", parentChatId: "adopted", adopted: true }),
+      line({ type: "chat_parent_set", timestamp: 10, chatId: "put-back", parentChatId: "mine", adopted: false }),
+      // Its parent link cleared: listed.
+      created("released", 11, "mine"),
+      line({ type: "chat_parent_set", timestamp: 12, chatId: "released", parentChatId: null, adopted: false }),
+    ].join(""))
+
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    const oldRule = (chatId: string) => {
+      const chat = store.getChat(chatId)!
+      return chat.parentChatId != null && !chat.adopted
+    }
+    const ids = ["mine", "child", "adopted", "born-then-adopted", "put-back", "released"]
+    for (const chatId of ids) expect([chatId, Boolean(store.getChat(chatId)!.hidden)]).toEqual([chatId, oldRule(chatId)])
+    expect(ids.filter((chatId) => store.getChat(chatId)!.hidden)).toEqual(["child", "put-back"])
+    expect(existsSync(join(dataDir, "sidebar-visibility.json"))).toBe(true)
+
+    // It is the field from here on: an agent lists a sub-chat, and the next
+    // boot neither runs the migration again nor writes anything.
+    await store.setChatHidden("child", false)
+    const log = await readFile(join(dataDir, "chats.jsonl"), "utf8")
+    const reopened = new EventStore(dataDir)
+    await reopened.initialize()
+    expect(reopened.getChat("child")).not.toHaveProperty("hidden")
+    expect(reopened.getChat("put-back")?.hidden).toBe(true)
+    expect(await readFile(join(dataDir, "chats.jsonl"), "utf8")).toBe(log)
+  })
+
+  test("a chat is hidden at creation when it has a parent, unless told otherwise, and the flag survives compaction", async () => {
+    const dataDir = await createTempDataDir()
+    const store = new EventStore(dataDir)
+    await store.initialize()
+    const project = await store.openProject(dataDir)
+    const own = await store.createChat(project.id)
+    const child = await store.createChat(project.id, { parentChatId: own.id, createdByChatId: own.id })
+    const listedChild = await store.createChat(project.id, { parentChatId: own.id, createdByChatId: own.id }, { hidden: false })
+    expect(own).not.toHaveProperty("hidden")
+    expect(child.hidden).toBe(true)
+    expect(listedChild).not.toHaveProperty("hidden")
+
+    await store.compact()
+    const reopened = new EventStore(dataDir)
+    await reopened.initialize()
+    expect(reopened.getChat(child.id)?.hidden).toBe(true)
+    expect(reopened.getChat(listedChild.id)).not.toHaveProperty("hidden")
   })
 })

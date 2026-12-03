@@ -22,7 +22,6 @@ import type {
   TerminalPreset,
 } from "./types"
 import type { SidebarPatch } from "./sidebar-patch"
-import type { TicketDetail } from "./tickets"
 
 export type { EditorPreset, TerminalPreset }
 
@@ -89,12 +88,6 @@ export type SubscriptionTopic =
   }
   | { type: "project-git"; projectId: string }
   | { type: "terminal"; terminalId: string }
-  /**
-   * One ticket of a delegator's board, whole: body, replies, history and its
-   * chats. Pushed again whenever any of that changes, a chat on it changing
-   * state included. Answered with null when the ticket does not exist.
-   */
-  | { type: "ticket"; chatId: string; ticketId: string }
 
 export interface TerminalSnapshot {
   terminalId: string
@@ -221,12 +214,16 @@ export type ClientCommand =
       terminal?: TerminalPreset
     }
   /**
-   * `delegator` makes the new chat a delegator. It can be made empty, to be sent to later.
-   * `chatId` is the id the chat is to have, a UUID of the client's making: the
+   * Whether the new chat is a delegator is the server's to decide (Delegator
+   * mode, `ChatCommands.create`). `chatId` is the id the chat is to have, a UUID of the client's making: the
    * web client goes to the chat's page as it sends this, not when it is acked.
    */
-  | { type: "chat.create"; projectId: string; delegator?: boolean; chatId?: string }
-  /** Makes an existing chat a delegator, or an ordinary chat again. */
+  | { type: "chat.create"; projectId: string; chatId?: string }
+  /**
+   * Makes an existing chat a delegator, or an ordinary chat again. It changes
+   * the agent's system prompt, so it takes effect on the chat's next turn,
+   * in a restarted session that carries the conversation over.
+   */
   | { type: "chat.setDelegator"; chatId: string; delegator: boolean }
   | { type: "chat.fork"; chatId: string }
   | { type: "chat.rename"; chatId: string; title: string }
@@ -294,8 +291,6 @@ export type ClientCommand =
       effort?: string
       planMode?: boolean
       autoPlan?: boolean
-      /** With no `chatId`: the chat this send creates is a delegator. Ignored otherwise. */
-      delegator?: boolean
     }
   | { type: "chat.refreshDiffs"; chatId: string }
   | { type: "chat.initGit"; chatId: string }
@@ -330,7 +325,16 @@ export type ClientCommand =
   | { type: "chat.createBranch"; chatId: string; name: string; baseBranchName?: string }
   | { type: "chat.discardDiffFile"; chatId: string; path: string }
   | { type: "chat.ignoreDiffFile"; chatId: string; path: string }
-  | { type: "chat.cancel"; chatId: string }
+  | {
+      type: "chat.cancel"
+      chatId: string
+      /**
+       * Whether the sub-chats this chat started stop with it. Absent is true,
+       * the behaviour before the flag: a client that does not send it still
+       * stops them. "Stop this turn" sends false.
+       */
+      cascade?: boolean
+    }
   | { type: "chat.stopDraining"; chatId: string }
   /** Stops one background task (a monitor, a workflow, a subagent) and leaves the turn running. */
   | { type: "chat.stopTask"; chatId: string; taskId: string }
@@ -342,6 +346,19 @@ export type ClientCommand =
       attachmentMode: StandaloneTranscriptAttachmentMode
     }
   | { type: "chat.respondTool"; chatId: string; toolUseId: string; result: unknown }
+  /**
+   * Answers a pending `request_secrets` call (`chat.respondTool` refuses one).
+   * `values` is keyed by field key; a key left out or empty is skipped, which
+   * only an optional field may be. `cancel` saves nothing. Acks with the
+   * call's `RequestSecretsToolResult`: names only. See shared/secrets.ts.
+   */
+  | { type: "secrets.submit"; chatId: string; toolUseId: string; values?: Record<string, string>; cancel?: boolean }
+  /** Acks with `SecretsListResult`. */
+  | { type: "secrets.list" }
+  /** Adds or replaces one secret from Settings. Acks with `SecretsListResult`. */
+  | { type: "secrets.set"; projectId: string; key: string; value: string }
+  /** Acks with `SecretsListResult`. */
+  | { type: "secrets.delete"; projectId: string; key: string }
   | {
       type: "message.enqueue"
       chatId: string
@@ -384,33 +401,6 @@ export type ClientCommand =
   | { type: "terminal.close"; terminalId: string }
   /** sinceVersion null → the client has no usable buffer; answer with a snapshot. */
   | { type: "terminal.tail"; terminalId: string; sinceVersion: number | null }
-  /**
-   * The user replying on a ticket. Stored on the ticket, marks it read, and
-   * goes to the delegator as a message with a `ticket` source: steered into
-   * a running turn where the harness can, queued where it cannot. A reply on
-   * a Done ticket reopens it. `chatId` is the delegator. Result: `{ replyId }`.
-   *
-   * `provider` to `autoPlan` are the delegator's composer settings, sent as
-   * `chat.send` sends them, and the turn the reply starts runs with them.
-   * Absent, it runs with what the delegator last ran with.
-   */
-  | {
-      type: "ticket.reply"
-      chatId: string
-      ticketId: string
-      text: string
-      attachments?: ChatAttachment[]
-      provider?: AgentProvider
-      model?: string
-      modelOptions?: ModelOptions
-      planMode?: boolean
-      autoPlan?: boolean
-    }
-  /** Close (`done`) or reopen (`open`) a ticket. A reopen is told to the delegator; a close is not. */
-  | { type: "ticket.setStatus"; chatId: string; ticketId: string; status: "done" | "open" }
-  /** Kept on the server, so it holds across devices. */
-  | { type: "ticket.markRead"; chatId: string; ticketId: string }
-  | { type: "ticket.markUnread"; chatId: string; ticketId: string }
 
 export type OpenExternalAction = Extract<ClientCommand, { type: "system.openExternal" }>["action"]
 
@@ -432,7 +422,6 @@ export type ServerSnapshot =
   | { type: "chat"; data: ChatSnapshot | null }
   | { type: "project-git"; data: ChatDiffSnapshot | null }
   | { type: "terminal"; data: TerminalSnapshot | null }
-  | { type: "ticket"; data: TicketDetail | null }
 
 export type ServerEnvelope =
   | { v: 1; type: "snapshot"; id: string; snapshot: ServerSnapshot }
