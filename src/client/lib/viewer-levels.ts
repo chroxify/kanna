@@ -6,8 +6,8 @@ import type { ViewerItem } from "../stores/viewerStore"
  * The pane holds one thing at a time, but things are opened from other
  * things, and each remembers where it came from: a file opened over a chat
  * (`returnTo`), a chat stepped to from another (`back`), a chat picked from
- * the graph (`graph`) or from a delegator's list (`delegated`). Read together
- * those are a stack, and this is its one reading.
+ * a delegator's pane (`delegated`). Read together those are a stack, and
+ * this is its one reading.
  *
  * Under all of it, on a delegator's page, is the pane's floor: the list of
  * the chats under the delegator. Whatever is opened there, from the list or
@@ -21,13 +21,12 @@ import type { ViewerItem } from "../stores/viewerStore"
 /** As much of a chat's viewer as says what is under it. */
 export interface ViewerLevel {
   item: ViewerItem
-  widthPx?: number
-  returnTo?: { item: ViewerItem; widthPx?: number }
+  returnTo?: { item: ViewerItem }
 }
 
 export type ViewerLevelBelow =
-  /** What Back shows, and the pane width to show it at, when one is remembered. */
-  | { item: ViewerItem; widthPx?: number }
+  /** What Back shows. */
+  | { item: ViewerItem }
   /** Nothing is under it: one more step shuts the pane. */
   | "closed"
 
@@ -37,30 +36,22 @@ function sameItem(left: ViewerItem, right: ViewerItem) {
 
 export function viewerLevelBelow(level: ViewerLevel, floor: ViewerItem | null): ViewerLevelBelow {
   const { item } = level
-  // Something opened over a chat, the graph or the list goes back to it, at
-  // the width it had.
-  if (level.returnTo) return { ...level.returnTo }
+  // Something opened over a chat or the delegator's pane goes back to it.
+  if (level.returnTo) return { item: level.returnTo.item }
 
-  // An open pane keeps its width whatever it shows, so it carries over.
-  const kept = level.widthPx !== undefined ? { widthPx: level.widthPx } : {}
   if (item.kind === "chat") {
-    const origin = {
-      ...(item.graph ? { graph: item.graph } : {}),
-      ...(item.delegated ? { delegated: item.delegated } : {}),
-    }
+    const origin = item.delegated ? { delegated: item.delegated } : {}
     const previous = item.back?.[item.back.length - 1]
     if (previous) {
       const back = item.back!.slice(0, -1)
-      return { item: { kind: "chat", chatId: previous, ...(back.length > 0 ? { back } : {}), ...origin }, ...kept }
+      return { item: { kind: "chat", chatId: previous, ...(back.length > 0 ? { back } : {}), ...origin } }
     }
-    // The first chat of a trail goes back to what it was picked from: the
-    // graph, which was itself opened over the list if there is one.
-    if (item.graph) return { item: { kind: "graph", chatId: item.graph }, ...kept }
-    if (item.delegated) return { item: { kind: "delegated", chatId: item.delegated }, ...kept }
+    // The first chat of a trail goes back to what it was picked from.
+    if (item.delegated) return { item: { kind: "delegated", chatId: item.delegated } }
   }
 
   if (!floor || sameItem(item, floor)) return "closed"
-  return { item: floor, ...kept }
+  return { item: floor }
 }
 
 /** Whether Back has somewhere to go: a level under this one that is not the pane shut. */

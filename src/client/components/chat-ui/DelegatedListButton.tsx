@@ -7,15 +7,14 @@ import { Button } from "../ui/button"
 import { DelegatorIcon } from "./delegator-icon"
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip"
 
-/** The delegated list's toggle, read once: for the command palette, which shows the same state. */
+/** The delegator pane's toggle, read once: for the command palette, which shows the same state. */
 export function isDelegatedPaneOpen(chatId: string): boolean {
   return Boolean(useRightSidebarStore.getState().chatViewers[chatId])
 }
 
 /**
- * Opens the list of the chats under a delegator in the viewer's pane, or
- * shuts the pane if it is open. What the navbar's button does, and the
- * command palette's entry.
+ * Opens a delegator's pane in the viewer, or shuts the pane if it is open.
+ * What the navbar's button does, and the command palette's entry.
  */
 export function toggleDelegatedPane(chatId: string) {
   if (isDelegatedPaneOpen(chatId)) useViewerStore.getState().shut()
@@ -23,10 +22,11 @@ export function toggleDelegatedPane(chatId: string) {
 }
 
 /**
- * A delegator's way to the chats under it: the navbar's button, just left of
- * the widgets toggle, on a delegator and nowhere else. It opens the list in
- * the viewer's pane and shuts the pane again, and counts the chats under the
- * delegator that want the user, pane open or not.
+ * A delegator's way to its pane, the list of the chats under it: the
+ * navbar's button, just left of the widgets toggle, on a delegator and
+ * nowhere else. It opens the pane and shuts it again, and counts the chats
+ * under the delegator that want the user, pane open or not: waiting on them,
+ * or finished and unread.
  *
  * One control at every width. Beside the chat it is a toggle among the
  * navbar's other plain icon buttons, lit while the pane is open as the

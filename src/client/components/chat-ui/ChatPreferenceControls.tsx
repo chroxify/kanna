@@ -1,11 +1,9 @@
 import { useMemo, useState, type ReactNode } from "react"
-import { Box, Brain, Gauge, ListTodo, LockOpen, Plus, Search, Sparkles, SquareMenu, SquareMinus } from "lucide-react"
+import { Box, Brain, Gauge, ListTodo, LockOpen, Plus, Search, Sparkles } from "lucide-react"
 import {
-  DEFAULT_CLAUDE_MODEL_OPTIONS,
   resolveModelLabel,
   type AgentProvider,
   type ChatMode,
-  type ClaudeContextWindow,
   type ClaudeModelOptions,
   type ClaudeReasoningEffort,
   type CodexModelOptions,
@@ -69,15 +67,12 @@ export function InputPopover({
   trigger,
   triggerClassName,
   disabled = false,
-  disabledTitle,
   align = "center",
   children,
 }: {
   trigger: React.ReactNode
   triggerClassName?: string
   disabled?: boolean
-  /** Why it is disabled, as the control's tooltip. */
-  disabledTitle?: string
   /** Where the panel lines up with the trigger. Composer controls center it; a trigger pinned to an edge wants "start". */
   align?: "start" | "center" | "end"
   children: React.ReactNode | ((close: () => void) => React.ReactNode)
@@ -88,7 +83,6 @@ export function InputPopover({
     return (
       <button
         disabled
-        title={disabledTitle}
         className={cn(
           "flex items-center gap-1.5 px-2 py-1 text-sm rounded-md text-muted-foreground [&>svg]:shrink-0 opacity-70 cursor-default [&>span]:whitespace-nowrap",
           triggerClassName
@@ -124,7 +118,6 @@ export function InputPopover({
 
 export type ModelOptionChange =
   | { type: "claudeReasoningEffort"; effort: ClaudeReasoningEffort }
-  | { type: "contextWindow"; contextWindow: ClaudeContextWindow }
   | { type: "codexReasoningEffort"; effort: CodexReasoningEffort }
   | { type: "piReasoningEffort"; effort: PiReasoningEffort }
   | { type: "fastMode"; fastMode: boolean }
@@ -195,6 +188,101 @@ function ModelPickerList({
   )
 }
 
+/**
+ * A harness's models as menu rows, with the selected one marked. Shared by the
+ * settings pill and the composer's harness menu, so both label Luna's Ultra
+ * and offer pi's "Add models…" the same way.
+ */
+export function ProviderModelList({
+  provider,
+  providerConfig,
+  model,
+  modelOptions,
+  onSelect,
+  onEditModels,
+}: {
+  provider: AgentProvider
+  providerConfig: ProviderCatalogEntry
+  model: string
+  modelOptions: ClaudeModelOptions | CodexModelOptions | CursorModelOptions | PiModelOptions
+  onSelect: (modelId: string) => void
+  /** Opens the Default Models dialog from pi's "Add models…" row. */
+  onEditModels?: () => void
+}) {
+  const codexModelOptions = provider === "codex" ? modelOptions as CodexModelOptions : null
+  return (
+    <ModelPickerList
+      models={providerConfig.models}
+      selectedModel={model}
+      onSelect={onSelect}
+      renderLabel={(candidate) =>
+        candidate.id === "gpt-5.6-luna" && codexModelOptions?.reasoningEffort === "ultra" ? (
+          <>
+            {candidate.label}{" "}
+            <span className="text-xs font-normal text-muted-foreground">Ultra → Max</span>
+          </>
+        ) : (
+          candidate.label
+        )
+      }
+      footer={provider === "pi" && onEditModels ? (
+        <PopoverMenuItem
+          onClick={onEditModels}
+          selected={false}
+          icon={<Plus className="h-4 w-4 text-muted-foreground" />}
+          label="Add models…"
+        />
+      ) : null}
+    />
+  )
+}
+
+/**
+ * The mode picker: a pill saying the current mode that opens the list. The
+ * composer shows it only while a mode other than Full Access is on, so the
+ * way back is one click on the thing that says you left it; the way in is
+ * Shift+Tab and the command palette.
+ */
+export function ChatModePicker({
+  mode,
+  options,
+  onModeChange,
+}: {
+  mode: ChatMode
+  options: ChatMode[]
+  onModeChange: (mode: ChatMode) => void
+}) {
+  const TriggerIcon = MODE_ICONS[mode]
+  return (
+    <InputPopover
+      trigger={(
+        <>
+          <TriggerIcon className="h-3.5 w-3.5" />
+          <span>{CHAT_MODE_LABELS[mode].label}</span>
+        </>
+      )}
+      triggerClassName={mode === "plan" ? "text-blue-400 dark:text-blue-300" : undefined}
+    >
+      {(close) => options.map((option) => {
+        const Icon = MODE_ICONS[option]
+        return (
+          <PopoverMenuItem
+            key={option}
+            onClick={() => {
+              onModeChange(option)
+              close()
+            }}
+            selected={mode === option}
+            icon={<Icon className="h-4 w-4 text-muted-foreground" />}
+            label={CHAT_MODE_LABELS[option].label}
+            description={CHAT_MODE_LABELS[option].description}
+          />
+        )
+      })}
+    </InputPopover>
+  )
+}
+
 interface ChatPreferenceControlsProps {
   availableProviders: ProviderCatalogEntry[]
   selectedProvider: AgentProvider
@@ -212,24 +300,7 @@ interface ChatPreferenceControlsProps {
   mode?: ChatMode
   onModeChange?: (mode: ChatMode) => void
   includeMode?: boolean
-  /**
-   * Retires the context-window and mode pills from the chat composer: each one
-   * renders only while its value is off the factory default (1M, Full Access).
-   * A pill that shows is still the full picker, so the way back to the default
-   * is one click on the thing that says you left it. The way in is the command
-   * palette (and Shift+Tab for modes). Settings leaves this off, since a
-   * default has to be settable from somewhere.
-   */
-  hideDefaults?: boolean
   className?: string
-  /** Drawn first in the row, before the harness: the new chat page's delegate control. */
-  leading?: React.ReactNode
-  /**
-   * The values shown are another chat's and are not this row's to change:
-   * every control is dimmed and opens nothing. `readOnlyTitle` says whose.
-   */
-  readOnly?: boolean
-  readOnlyTitle?: string
 }
 
 const MODE_ICONS: Record<ChatMode, typeof LockOpen> = {
@@ -253,11 +324,7 @@ export function ChatPreferenceControls({
   mode = "full-access",
   onModeChange,
   includeMode = true,
-  hideDefaults = false,
   className,
-  leading,
-  readOnly = false,
-  readOnlyTitle,
 }: ChatPreferenceControlsProps) {
   const providerConfig = availableProviders.find((provider) => provider.id === selectedProvider) ?? availableProviders[0]
   const unauthenticatedHarnesses = useUnauthenticatedHarnesses()
@@ -275,7 +342,6 @@ export function ChatPreferenceControls({
     : providerConfig?.label ?? selectedProvider
   const ProviderIcon = PROVIDER_ICONS[selectedProvider]
   const ModelIcon = Box
-  const codexModelOptions = selectedProvider === "codex" ? modelOptions as CodexModelOptions : null
   // Central availability registry (shared with the command palette): which
   // option controls exist for this provider/model and their current values.
   // Only `provider` and `model`/`modelOptions` feed the non-mode controls; the
@@ -290,15 +356,7 @@ export function ChatPreferenceControls({
     } as ComposerState,
     providerConfig
   )
-  const modeControl = includeMode && onModeChange && !(hideDefaults && controls.mode?.selected === "full-access")
-    ? controls.mode
-    : null
-  const contextWindowControl =
-    hideDefaults && controls.contextWindow?.selectedId === DEFAULT_CLAUDE_MODEL_OPTIONS.contextWindow
-      ? null
-      : controls.contextWindow
-  const ContextWindowIcon = controls.contextWindow?.selectedId === "1m" ? SquareMenu : SquareMinus
-
+  const modeControl = includeMode && onModeChange ? controls.mode : null
   const reasoningChangeFor = (effortId: string): ModelOptionChange =>
     selectedProvider === "claude"
       ? { type: "claudeReasoningEffort", effort: effortId as ClaudeReasoningEffort }
@@ -308,11 +366,9 @@ export function ChatPreferenceControls({
 
   return (
     <div className={cn("flex md:justify-center items-center gap-0.5", className)}>
-      {leading}
       {showProviderPicker ? (
         <InputPopover
-          disabled={readOnly || providerLocked || !onProviderChange}
-          disabledTitle={readOnly ? readOnlyTitle : undefined}
+          disabled={providerLocked || !onProviderChange}
           trigger={(
             <>
               <ProviderIcon className="h-3.5 w-3.5" />
@@ -346,8 +402,6 @@ export function ChatPreferenceControls({
       ) : null}
 
       <InputPopover
-        disabled={readOnly}
-        disabledTitle={readOnlyTitle}
         trigger={(
           <>
             <ModelIcon className="h-3.5 w-3.5" />
@@ -356,42 +410,25 @@ export function ChatPreferenceControls({
         )}
       >
         {(close) => (
-          <ModelPickerList
-            models={providerConfig.models}
-            selectedModel={model}
+          <ProviderModelList
+            provider={selectedProvider}
+            providerConfig={providerConfig}
+            model={model}
+            modelOptions={modelOptions}
             onSelect={(modelId) => {
               onModelChange(selectedProvider, modelId)
               close()
             }}
-            renderLabel={(candidate) =>
-              candidate.id === "gpt-5.6-luna" && codexModelOptions?.reasoningEffort === "ultra" ? (
-                <>
-                  {candidate.label}{" "}
-                  <span className="text-xs font-normal text-muted-foreground">Ultra → Max</span>
-                </>
-              ) : (
-                candidate.label
-              )
-            }
-            footer={selectedProvider === "pi" && onEditModels ? (
-              <PopoverMenuItem
-                onClick={() => {
-                  close()
-                  onEditModels()
-                }}
-                selected={false}
-                icon={<Plus className="h-4 w-4 text-muted-foreground" />}
-                label="Add models…"
-              />
-            ) : null}
+            onEditModels={onEditModels ? () => {
+              close()
+              onEditModels()
+            } : undefined}
           />
         )}
       </InputPopover>
 
       {controls.reasoning ? (
         <InputPopover
-          disabled={readOnly}
-          disabledTitle={readOnlyTitle}
           trigger={(
             <>
               <Brain className="h-3.5 w-3.5" />
@@ -419,44 +456,11 @@ export function ChatPreferenceControls({
         </InputPopover>
       ) : null}
 
-      {contextWindowControl ? (
-        <InputPopover
-          disabled={readOnly}
-          disabledTitle={readOnlyTitle}
-          trigger={(
-            <>
-              <ContextWindowIcon className="h-3.5 w-3.5" />
-              <span>{
-                contextWindowControl.options.find((option) => option.id === contextWindowControl.selectedId)?.label
-                  ?? contextWindowControl.selectedId
-              }</span>
-            </>
-          )}
-        >
-          {(close) => contextWindowControl.options.map((option) => (
-            <PopoverMenuItem
-              key={option.id}
-                onClick={() => {
-                  onModelOptionChange({ type: "contextWindow", contextWindow: option.id as ClaudeContextWindow })
-                  close()
-                }}
-                selected={contextWindowControl.selectedId === option.id}
-                icon={option.id === "1m"
-                  ? <SquareMenu className="h-4 w-4 text-muted-foreground" />
-                  : <SquareMinus className="h-4 w-4 text-muted-foreground" />}
-                label={option.label}
-              />
-          ))}
-        </InputPopover>
-      ) : null}
-
       {controls.fastMode ? (() => {
         const fastEnabled = controls.fastMode.enabled
         const fastLabel = selectedProvider === "cursor" ? "Fast" : "Fast Mode"
         return (
           <InputPopover
-            disabled={readOnly}
-            disabledTitle={readOnlyTitle}
             trigger={(
               <>
                 {fastEnabled
@@ -494,39 +498,9 @@ export function ChatPreferenceControls({
         )
       })() : null}
 
-      {modeControl ? (() => {
-        const TriggerIcon = MODE_ICONS[modeControl.selected]
-        return (
-          <InputPopover
-            disabled={readOnly}
-            disabledTitle={readOnlyTitle}
-            trigger={(
-              <>
-                <TriggerIcon className="h-3.5 w-3.5" />
-                <span>{CHAT_MODE_LABELS[modeControl.selected].label}</span>
-              </>
-            )}
-            triggerClassName={modeControl.selected === "plan" ? "text-blue-400 dark:text-blue-300" : undefined}
-          >
-            {(close) => modeControl.options.map((option) => {
-              const Icon = MODE_ICONS[option]
-              return (
-                <PopoverMenuItem
-                  key={option}
-                  onClick={() => {
-                    onModeChange?.(option)
-                    close()
-                  }}
-                  selected={modeControl.selected === option}
-                  icon={<Icon className="h-4 w-4 text-muted-foreground" />}
-                  label={CHAT_MODE_LABELS[option].label}
-                  description={CHAT_MODE_LABELS[option].description}
-                />
-              )
-            })}
-          </InputPopover>
-        )
-      })() : null}
+      {modeControl && onModeChange ? (
+        <ChatModePicker mode={modeControl.selected} options={modeControl.options} onModeChange={onModeChange} />
+      ) : null}
     </div>
   )
 }
