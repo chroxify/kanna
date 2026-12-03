@@ -3,6 +3,17 @@ export const ALLOW_FOCUS_RETAIN_ATTRIBUTE = "data-allow-focus-retain"
 export const RESTORE_CHAT_INPUT_FOCUS_EVENT = "kanna:restore-chat-input-focus"
 /** Fired by the command palette's "Attach Files" action; ChatInput opens its file picker. */
 export const REQUEST_ATTACH_FILES_EVENT = "kanna:request-attach-files"
+/** Files for the page's main composer to attach, as if pasted (`attachFilesToComposer`). */
+export const ATTACH_FILES_EVENT = "kanna:attach-files"
+
+/**
+ * Hands files to the page's main composer, from somewhere that has no ref to
+ * it (the viewer). False when no composer took them: a page without one,
+ * such as the export viewer.
+ */
+export function attachFilesToComposer(files: File[]): boolean {
+  return !window.dispatchEvent(new CustomEvent(ATTACH_FILES_EVENT, { detail: { files }, cancelable: true }))
+}
 export const CHAT_INPUT_ATTRIBUTE = "data-chat-input"
 export const CHAT_SELECTION_ZONE_ATTRIBUTE = "data-chat-selection-zone"
 
@@ -67,6 +78,31 @@ export function focusNextChatInput(current: HTMLTextAreaElement | null, document
   if (!nextInput) return false
 
   nextInput.focus({ preventScroll: true })
+  return true
+}
+
+/**
+ * Whether focus that has landed on `target` while a chat is opening goes to
+ * the composer instead (see the arrival claim in `useStickyChatFocus`).
+ *
+ * It does unless it landed somewhere that is itself asking for it: a field to
+ * type in (a search box, a terminal), the viewer, or anything inside a layer
+ * that is up (a dialog, a menu, a hover card). Those last also trap focus, and
+ * taking it from one would only have it taken straight back.
+ */
+export function shouldComposerClaimFocus(args: {
+  target: Element | null
+  fallback: { disabled?: boolean } | null
+  hasActiveOverlay: boolean
+}): boolean {
+  const { target, fallback, hasActiveOverlay } = args
+
+  if (!fallback || fallback.disabled) return false
+  if (target === fallback) return false
+  if (hasActiveOverlay) return false
+  if (isTextEntryTarget(target)) return false
+  if (hasAttributeInTree(target, FOCUS_FALLBACK_IGNORE_ATTRIBUTE)) return false
+  if (target?.closest("[data-state='open']")) return false
   return true
 }
 

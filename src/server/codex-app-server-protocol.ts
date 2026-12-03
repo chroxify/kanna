@@ -36,6 +36,33 @@ export interface ThreadStartParams {
   persistExtendedHistory: boolean
 }
 
+export interface ConfigReadParams {
+  includeLayers?: boolean
+  cwd?: string | null
+}
+
+export interface ConfigReadResponse {
+  config: {
+    mcp_servers?: Record<string, unknown> | null
+  } & Record<string, unknown>
+}
+
+export interface ListMcpServerStatusParams {
+  cursor?: string | null
+  limit?: number | null
+  detail?: "full" | "toolsAndAuthOnly" | null
+  threadId?: string | null
+}
+
+export interface ListMcpServerStatusResponse {
+  data: Array<{
+    name: string
+    /** The plugin that brings the server; null for config.toml servers and built-ins. */
+    pluginId: string | null
+  }>
+  nextCursor: string | null
+}
+
 export interface ThreadResumeParams {
   config?: Record<string, unknown>
   threadId: string
@@ -57,6 +84,8 @@ export interface ThreadForkParams {
   sandbox?: "read-only" | "workspace-write" | "danger-full-access" | null
   ephemeral?: boolean
   persistExtendedHistory: boolean
+  /** The last turn to fork through, inclusive: turns after it are left out of the fork. It cannot be in progress. */
+  lastTurnId?: string | null
 }
 
 export interface TextUserInput {
@@ -587,6 +616,14 @@ export interface CodexRateLimitSnapshot {
   secondary?: CodexRateLimitWindow | null
   credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null
   planType?: string | null
+  /** Enterprise spend cap: decimal-string amounts, `resetsAt` in Unix seconds. */
+  individualLimit?: {
+    limit?: string | null
+    used?: string | null
+    remainingPercent?: number | null
+    resetsAt?: number | null
+  } | null
+  spendControlReached?: boolean | null
 }
 
 export interface AccountRateLimitsUpdatedNotification {

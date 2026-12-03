@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test"
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import path from "node:path"
-import type { AppSettingsSnapshot, KeybindingsSnapshot, LlmProviderSnapshot, SidebarData, UpdateSnapshot } from "../shared/types"
+import type { AppSettingsSnapshot, ChatSnapshot, KannaStatus, KeybindingsSnapshot, LlmProviderSnapshot, SidebarData, UpdateSnapshot } from "../shared/types"
 import { applySidebarPatch, type SidebarPatch } from "../shared/sidebar-patch"
 import { PROTOCOL_VERSION } from "../shared/types"
 import { findTranscriptWindowStart } from "../shared/transcript-window"
+import { TurnFoldCache } from "./turn-folds"
+import { foldChatSnapshot } from "../client/app/snapshotEquality"
 import { createEmptyState } from "./events"
 import { EventStore } from "./event-store"
 import { deriveLocalProjectsSnapshot } from "./read-models"
@@ -38,6 +40,7 @@ function withSidebarGroupDefaults(group: {
     lastMessageAt?: number
     canFork?: boolean
     hasAutomation: boolean
+    hidden?: boolean
   }>
 }) {
   return {
@@ -111,7 +114,6 @@ const DEFAULT_APP_SETTINGS_SNAPSHOT: AppSettingsSnapshot = {
       model: "claude-opus-4-8",
       modelOptions: {
         reasoningEffort: "high",
-        contextWindow: "1m",
         fastMode: false,
       },
       planMode: false,
@@ -1258,6 +1260,52 @@ describe("ws-router", () => {
     expect(ws.sent).toHaveLength(6)
   })
 
+  test("a waiting chat's count reaches the sidebar when it changes, though its status has not", async () => {
+    const state = createEmptyState()
+    state.projectsById.set("project-1", { id: "project-1", localPath: "/tmp/project", title: "Project", createdAt: 1, updatedAt: 1 })
+    state.chatsById.set("chat-1", {
+      id: "chat-1",
+      projectId: "project-1",
+      title: "Chat",
+      createdAt: 1,
+      updatedAt: 1,
+      unread: false,
+      provider: null,
+      planMode: false,
+      autoPlan: false,
+      sessionToken: null,
+      lastTurnOutcome: null,
+    })
+    let chats = 2
+    const router = createTestRouter({
+      // Versioned, as the real store is, so the sidebar is memoized: a count
+      // left out of the memo's key would be served stale from it.
+      store: createFakeStore({ state, stateVersion: 1 }),
+      agent: {
+        getActiveStatuses: () => new Map(),
+        getChatStatuses: () => new Map([["chat-1", "waiting_on_subagent"]]),
+        getWaitingOn: () => ({ chats, agents: 0 }),
+        getDrainingChatIds: () => new Set(),
+      } as never,
+    })
+    const ws = new FakeWebSocket()
+    router.handleOpen(ws as never)
+    ws.data.subscriptions.set("sidebar-1", { type: "sidebar" })
+
+    await router.broadcastChatChange({ sidebar: true })
+    expect(JSON.stringify(ws.sent.at(-1))).toContain('"waitingOn":{"chats":2,"agents":0}')
+    const sentBefore = ws.sent.length
+
+    // Nothing moved: nothing sent.
+    await router.broadcastChatChange({ sidebar: true })
+    expect(ws.sent).toHaveLength(sentBefore)
+
+    chats = 1
+    await router.broadcastChatChange({ sidebar: true })
+    expect(ws.sent.length).toBeGreaterThan(sentBefore)
+    expect(JSON.stringify(ws.sent.at(-1))).toContain('"chats":1')
+  })
+
   test("subscribes to project git snapshots independently from chat snapshots", async () => {
     const state = createEmptyState()
     state.projectsById.set("project-1", {
@@ -1622,6 +1670,7 @@ describe("ws-router", () => {
               localPath: "/tmp/project",
               provider: null,
               hasAutomation: false,
+              hidden: false,
             }],
           })],
         },
@@ -1648,6 +1697,7 @@ describe("ws-router", () => {
               localPath: "/tmp/project",
               provider: null,
               hasAutomation: false,
+              hidden: false,
             }],
           })],
         },
@@ -1918,6 +1968,7 @@ describe("ws-router", () => {
               provider: "claude",
               canFork: true,
               hasAutomation: false,
+              hidden: false,
             }, {
               _id: "chat-1",
               _creationTime: 1,
@@ -1929,6 +1980,7 @@ describe("ws-router", () => {
               provider: "claude",
               canFork: true,
               hasAutomation: false,
+              hidden: false,
             }],
           })],
         },
@@ -2653,6 +2705,147 @@ describe("transcript windows", () => {
     expect(ws.sent[4]).toEqual({ v: PROTOCOL_VERSION, type: "ack", id: "older-2", result: { startIndex: 0 } })
   })
 
+  describe("turn folds", () => {
+    /** A turn that folds: its work, then its reply and its end. */
+    function workTurn(n: number, at: number) {
+      return [
+        { _id: `p${n}`, createdAt: at, kind: "user_prompt", content: `question ${n}` },
+        { _id: `a${n}`, createdAt: at + 1, kind: "assistant_text", text: "Looking." },
+        { _id: `c${n}`, createdAt: at + 2, kind: "tool_call", tool: { kind: "tool", toolKind: "bash", toolName: "Bash", toolId: `t${n}`, input: {} } },
+        { _id: `r${n}`, createdAt: at + 3, kind: "tool_result", toolId: `t${n}`, content: "ok" },
+        { _id: `b${n}`, createdAt: at + 4, kind: "assistant_text", text: `Answer ${n}.` },
+        { _id: `e${n}`, createdAt: at + 5, kind: "result", subtype: "success", isError: false, durationMs: 5, result: "" },
+      ]
+    }
+
+    /**
+     * A router over a store that behaves as the EventStore does: a push
+     * clones only the tail past what the socket holds, and the folds come
+     * from the real cache. The fake above clones everything, which is how
+     * folds cut to the cloned tail went unseen.
+     */
+    function foldRouter(entries: Array<Record<string, unknown>>, status: { value: string }) {
+      const state = createEmptyState()
+      state.projectsById.set("project-1", { id: "project-1", localPath: "/tmp/project", title: "Project", createdAt: 1, updatedAt: 1 })
+      state.chatsById.set("chat-1", {
+        id: "chat-1", projectId: "project-1", title: "Chat", createdAt: 1, updatedAt: 1, unread: false,
+        provider: null, planMode: false, autoPlan: false, sessionToken: null, lastTurnOutcome: null,
+      })
+      const typed = entries as never[]
+      const folds = new TurnFoldCache()
+      const store = createFakeStore({
+        state,
+        getChat: (chatId: string) => state.chatsById.get(chatId) ?? null,
+        getProject: (projectId: string) => state.projectsById.get(projectId) ?? null,
+        getTranscriptLength: () => entries.length,
+        getClientTranscript: (_chatId: string, fromIndex = 0, options?: { status?: KannaStatus; foldsFrom?: number }) => ({
+          messages: entries.slice(fromIndex),
+          startIndex: fromIndex,
+          readAnchor: null,
+          ...(options?.status ? { turnFolds: folds.get(typed, options.status, options.foldsFrom ?? fromIndex) } : {}),
+        }),
+        getEntryIdAt: (_chatId: string, index: number) => (entries[index] as { _id?: string } | undefined)?._id ?? null,
+        getInitialTranscriptWindowStart: (_chatId: string, assistantMessages: number) =>
+          findTranscriptWindowStart(typed, { endExclusive: entries.length, assistantMessages }),
+        widenTranscriptWindowStart: (_chatId: string, current: number, options: { assistantMessages: number }) =>
+          findTranscriptWindowStart(typed, { endExclusive: current, assistantMessages: options.assistantMessages }),
+      })
+      return createTestRouter({
+        store,
+        agent: { getActiveStatuses: () => new Map([["chat-1", status.value]]), getDrainingChatIds: () => new Set() } as never,
+        appSettings: createFakeAppSettings({
+          getSnapshot: () => ({ ...DEFAULT_APP_SETTINGS_SNAPSHOT, transcript: { windowAssistantMessages: 2 } }),
+        }),
+      })
+    }
+
+    /** What a client holds after every push so far, folded as the web client folds them. */
+    function held(ws: FakeWebSocket) {
+      let snapshot: ChatSnapshot | null = null
+      for (const message of ws.sent as Array<{ type?: string; snapshot?: { data: ChatSnapshot } }>) {
+        if (message.type === "snapshot" && message.snapshot) snapshot = foldChatSnapshot(snapshot, null, message.snapshot.data)
+      }
+      return snapshot!
+    }
+
+    test("a folded turn stays folded and unchanged through loadOlder, the next turn and its end, and a reconnect", async () => {
+      const entries: Array<Record<string, unknown>> = [...workTurn(1, 100), ...workTurn(2, 200), ...workTurn(3, 300)]
+      const status = { value: "idle" }
+      const router = foldRouter(entries, status)
+      const ws = new FakeWebSocket()
+      router.handleOpen(ws as never)
+      await router.handleMessage(ws as never, JSON.stringify({ v: 1, type: "subscribe", id: "sub", topic: { type: "chat", chatId: "chat-1" } }))
+
+      // The window opens on turn 3, which has ended.
+      const p3 = held(ws).turnFolds!.folds.p3!
+      expect(p3.replyEntryId).toBe("b3")
+      expect(held(ws).turnFolds!.runningTurnId).toBeUndefined()
+
+      // Older history brings turn 2's fold; turn 3's is untouched.
+      await router.handleMessage(ws as never, JSON.stringify({ v: 1, type: "command", id: "older", command: { type: "chat.loadOlder", chatId: "chat-1" } }))
+      await router.broadcastSnapshots()
+      const p2 = held(ws).turnFolds!.folds.p2!
+      expect(p2.replyEntryId).toBe("b2")
+      expect(held(ws).turnFolds!.folds.p3).toEqual(p3)
+
+      // The next turn starts. This is where the earlier folds used to go.
+      const next = workTurn(4, 400)
+      entries.push(next[0]!)
+      status.value = "running"
+      await router.broadcastSnapshots()
+      expect(held(ws).turnFolds!.folds.p3).toEqual(p3)
+      expect(held(ws).turnFolds!.folds.p2).toEqual(p2)
+      expect(held(ws).turnFolds!.runningTurnId).toBe("p4")
+      expect(held(ws).turnFolds!.workingSince).toBe(400)
+
+      // It streams: no fold for it, and nothing else moves.
+      for (const entry of next.slice(1, -1)) {
+        entries.push(entry)
+        await router.broadcastSnapshots()
+        expect(held(ws).turnFolds!.folds.p4).toBeUndefined()
+        expect(held(ws).turnFolds!.folds.p3).toEqual(p3)
+      }
+
+      // It ends: it folds, and the others are as they were.
+      entries.push(next[next.length - 1]!)
+      status.value = "idle"
+      await router.broadcastSnapshots()
+      const ended = held(ws).turnFolds!
+      expect(ended.runningTurnId).toBeUndefined()
+      expect(ended.folds.p4?.replyEntryId).toBe("b4")
+      expect(ended.folds.p3).toEqual(p3)
+      expect(ended.folds.p2).toEqual(p2)
+
+      // A reconnect (or a reload) gets the same folds for its window.
+      const again = new FakeWebSocket()
+      router.handleOpen(again as never)
+      await router.handleMessage(again as never, JSON.stringify({ v: 1, type: "subscribe", id: "sub", topic: { type: "chat", chatId: "chat-1" } }))
+      expect(held(again).turnFolds!.folds.p4).toEqual(ended.folds.p4!)
+    })
+
+    test("an incremental push carries only the folds the client has not had", async () => {
+      const entries: Array<Record<string, unknown>> = [...workTurn(1, 100), ...workTurn(2, 200)]
+      const status = { value: "idle" }
+      const router = foldRouter(entries, status)
+      const ws = new FakeWebSocket()
+      router.handleOpen(ws as never)
+      await router.handleMessage(ws as never, JSON.stringify({ v: 1, type: "subscribe", id: "sub", topic: { type: "chat", chatId: "chat-1" } }))
+
+      const next = workTurn(3, 300)
+      entries.push(next[0]!)
+      status.value = "running"
+      await router.broadcastSnapshots()
+      const started = (ws.sent.at(-1) as { snapshot: { data: ChatSnapshot } }).snapshot.data
+      expect(started.incremental).toBe(true)
+      expect(started.turnFolds).toEqual({ folds: {}, runningTurnId: "p3", workingSince: 300 })
+
+      // A streamed entry with nothing new about the folds leaves them out.
+      entries.push(next[1]!)
+      await router.broadcastSnapshots()
+      expect((ws.sent.at(-1) as { snapshot: { data: ChatSnapshot } }).snapshot.data.turnFolds).toBeUndefined()
+    })
+  })
+
   test("a cached span reaching further back than the default keeps the client's window", async () => {
     const router = createWindowedRouter([...turn(1), ...turn(2), ...turn(3)])
     const ws = new FakeWebSocket()
@@ -2744,5 +2937,132 @@ describe("transcript windows", () => {
     // The first push and the unsubscribe ack, nothing after.
     expect(ws.sent).toHaveLength(2)
     expect(ws.sent[1]).toEqual({ v: PROTOCOL_VERSION, type: "ack", id: "bg" })
+  })
+
+  test("chat.create makes a delegator while Delegator mode is on, and chat.setDelegator changes one", async () => {
+    const calls: unknown[] = []
+    const appSettings = createFakeAppSettings()
+    const router = createTestRouter({
+      appSettings,
+      store: createFakeStore({
+        createChat: async (projectId: string, lineage: unknown, options: unknown) => {
+          calls.push(["create", projectId, lineage, options])
+          return { id: `chat-${calls.length}` }
+        },
+        setChatDelegator: async (chatId: string, delegator: boolean) => { calls.push(["set", chatId, delegator]) },
+        getChat: () => ({ provider: "codex" }),
+      }),
+    })
+    const ws = new FakeWebSocket()
+    const send = (id: string, command: unknown) => router.handleMessage(ws as never, JSON.stringify({ v: 1, type: "command", id, command }))
+
+    // On by default. A client that still asks for a delegator is not heard: the mode decides.
+    await send("a", { type: "chat.create", projectId: "project-1" })
+    await appSettings.writePatch({ delegatorMode: false })
+    await send("b", { type: "chat.create", projectId: "project-1", delegator: true })
+    await send("c", { type: "chat.setDelegator", chatId: "chat-1", delegator: false })
+
+    expect(calls).toEqual([
+      ["create", "project-1", undefined, { delegator: true }],
+      ["create", "project-1", undefined, { delegator: false }],
+      ["set", "chat-1", false],
+    ])
+    // The new chat's id comes back on the ack, as for any chat.
+    expect(ws.sent).toContainEqual({ v: PROTOCOL_VERSION, type: "ack", id: "a", result: { chatId: "chat-1" } })
+    expect(ws.sent).toContainEqual({ v: PROTOCOL_VERSION, type: "ack", id: "c" })
+  })
+
+  // The web client goes to a new chat's page as it sends `chat.create`, with
+  // an id of its own making, so the page's subscription can be handled while
+  // the chat is still being written. Whichever lands first, the socket ends
+  // up holding the chat.
+  test.each(["create first", "subscribe first"])("a chat made with the client's id reaches a subscription sent alongside it (%s)", async (order) => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "kanna-client-chat-id-"))
+    try {
+      const store = new EventStore(dataDir)
+      await store.initialize()
+      const project = await store.openProject(dataDir)
+      const router = createTestRouter({ store })
+      const ws = new FakeWebSocket()
+      router.handleOpen(ws as never)
+      const chatId = "0b9c4d0e-6f0a-4a57-9d55-1f3a6c1d2e77"
+      const create = () => router.handleMessage(ws as never, JSON.stringify({
+        v: PROTOCOL_VERSION, type: "command", id: "create", command: { type: "chat.create", projectId: project.id, chatId },
+      }))
+      const subscribe = () => router.handleMessage(ws as never, JSON.stringify({
+        v: PROTOCOL_VERSION, type: "subscribe", id: "chat-sub", topic: { type: "chat", chatId },
+      }))
+
+      // Neither is awaited before the other is handed over, as on a socket.
+      await Promise.all(order === "create first" ? [create(), subscribe()] : [subscribe(), create()])
+
+      expect(ws.sent).toContainEqual({ v: PROTOCOL_VERSION, type: "ack", id: "create", result: { chatId } })
+      const pushes = ws.sent.filter((message): message is { id: string; snapshot: { data: { runtime: { chatId: string; title: string } } | null } } => (
+        (message as { type?: string; id?: string }).type === "snapshot" && (message as { id?: string }).id === "chat-sub"
+      ))
+      expect(pushes.at(-1)?.snapshot.data?.runtime).toMatchObject({ chatId, title: "New Chat", projectId: project.id })
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  // What the new chat's page sends behind its `chat.create` is handled while
+  // the chat is still on its way to disk. It waits for the chat, rather than
+  // being told there is no such chat.
+  test("what names a chat still being made waits for it", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "kanna-client-chat-id-"))
+    try {
+      const store = new EventStore(dataDir)
+      await store.initialize()
+      const project = await store.openProject(dataDir)
+      const router = createTestRouter({ store })
+      const ws = new FakeWebSocket()
+      router.handleOpen(ws as never)
+      const chatId = "5d2f8a10-3c4b-4e6f-8a9b-0c1d2e3f4a5b"
+      const send = (envelope: Record<string, unknown>) => router.handleMessage(ws as never, JSON.stringify({ v: PROTOCOL_VERSION, ...envelope }))
+
+      await Promise.all([
+        send({ type: "command", id: "create", command: { type: "chat.create", projectId: project.id, chatId } }),
+        send({ type: "command", id: "rename", command: { type: "chat.rename", chatId, title: "Named at once" } }),
+        // Left as soon as it was opened: the subscription must not outlive it.
+        send({ type: "subscribe", id: "chat-sub", topic: { type: "chat", chatId } }),
+        send({ type: "unsubscribe", id: "chat-sub" }),
+      ])
+
+      expect(ws.sent.filter((message) => (message as { type?: string }).type === "error")).toEqual([])
+      expect(ws.sent).toContainEqual({ v: PROTOCOL_VERSION, type: "ack", id: "rename" })
+      expect(store.getChat(chatId)?.title).toBe("Named at once")
+      expect(ws.data.subscriptions.has("chat-sub")).toBe(false)
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
+  })
+
+  test("a chat that could not be made fails what waited on it, and holds nothing back afterwards", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "kanna-client-chat-id-"))
+    try {
+      const store = new EventStore(dataDir)
+      await store.initialize()
+      const router = createTestRouter({ store })
+      const ws = new FakeWebSocket()
+      router.handleOpen(ws as never)
+      const chatId = "7e1a9b22-4d5c-4f70-9b8a-1d2e3f4a5b6c"
+      const send = (id: string, command: Record<string, unknown>) => router.handleMessage(ws as never, JSON.stringify({ v: PROTOCOL_VERSION, type: "command", id, command }))
+
+      await Promise.all([
+        send("create", { type: "chat.create", projectId: "no-such-project", chatId }),
+        send("rename", { type: "chat.rename", chatId, title: "Never" }),
+      ])
+      await send("later", { type: "chat.rename", chatId, title: "Never" })
+
+      const errors = ws.sent.filter((message) => (message as { type?: string }).type === "error") as Array<{ id: string; message: string }>
+      expect(errors.map((error) => [error.id, error.message])).toEqual([
+        ["create", "Project not found"],
+        ["rename", "Chat not found"],
+        ["later", "Chat not found"],
+      ])
+    } finally {
+      await rm(dataDir, { recursive: true, force: true })
+    }
   })
 })

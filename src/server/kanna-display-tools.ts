@@ -24,6 +24,14 @@ export function attachmentKind(mime: string): DisplayAttachment["kind"] {
 }
 
 /**
+ * The file never passes through memory: only an 8 KB header is read, the copy
+ * is file to file (an APFS clone on a Mac), and the media route streams it back.
+ * Downloads through the Cloudflare tunnel are not capped the way uploads are, so
+ * this is higher than the composer's upload limit in server.ts. It only guards disk.
+ */
+export const MAX_ATTACHMENT_BYTES = 1024 * 1024 * 1024
+
+/**
  * Copies a local file into the chat's media storage and describes it for the transcript.
  * Every tool that shows local files goes through here, so the files stay available
  * after the source changes and render through the same attachment card.
@@ -39,7 +47,7 @@ export async function storeLocalAttachment(
   try {
     const info = await handle.stat()
     if (!info.isFile()) throw new Error("Attachments must be files.")
-    if (info.size > 100 * 1024 * 1024) throw new Error("Attachments must be 100 MB or smaller.")
+    if (info.size > MAX_ATTACHMENT_BYTES) throw new Error(`Attachments must be ${MAX_ATTACHMENT_BYTES / 1024 ** 3} GB or smaller. "${path.basename(source)}" is ${(info.size / 1024 ** 3).toFixed(2)} GB.`)
     size = info.size
     const header = Buffer.alloc(Math.min(size, 8192))
     await handle.read(header, 0, header.length, 0)
@@ -57,42 +65,62 @@ export async function storeLocalAttachment(
   }
 }
 
+/** One attachment as the tools take it: a local path or a web URL. */
+export const attachmentItemSchema = attachmentSchema.shape.attachments.element
+type AttachmentItem = z.infer<typeof attachmentItemSchema>
+
+/**
+ * Attachments as the transcript stores them: local files copied into the
+ * chat's media, URLs checked and named. `cleanup` removes the copies, for a
+ * caller that fails after this succeeded; this removes them itself if it fails.
+ */
+export async function resolveAttachments(
+  items: AttachmentItem[],
+  context: { chatId: string; cwd: string; dataDir?: string; signal: AbortSignal },
+): Promise<{ attachments: DisplayAttachment[]; cleanup: () => Promise<void> }> {
+  const resolved: DisplayAttachment[] = []
+  const copied: string[] = []
+  const cleanup = async () => { await Promise.all(copied.map(file => rm(file, { force: true }))) }
+  try {
+    for (const item of items) {
+      context.signal.throwIfAborted()
+      if (Boolean(item.path) === Boolean(item.url)) throw new Error("Each attachment needs exactly one path or url.")
+      if (item.url) {
+        const url = new URL(item.url)
+        if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw new Error("Attachment URLs must use HTTP or HTTPS without embedded credentials.")
+        const name = decodeURIComponent(url.pathname.split("/").pop() || "attachment")
+        const mimeType = Bun.file(name).type || "application/octet-stream"
+        const kind = mimeType === "image/svg+xml" ? "file" : item.kind ?? attachmentKind(mimeType)
+        resolved.push({ type: "attachment", url: url.href, name, kind, mimeType, size: null })
+        continue
+      }
+      const stored = await storeLocalAttachment(path.resolve(context.cwd, item.path!), context)
+      copied.push(stored.destination)
+      resolved.push(stored.attachment)
+    }
+    context.signal.throwIfAborted()
+    return { attachments: resolved, cleanup }
+  } catch (error) {
+    await cleanup()
+    throw error
+  }
+}
+
+const sendAttachmentsSchema = attachmentSchema
+
 export const DISPLAY_TOOLS: readonly KannaToolDefinition[] = [
   SHOW_VISUALIZATION_TOOL,
   {
     name: "send_attachments",
     description: "Show images, videos, and file links in the chat. Supply local paths or HTTP/HTTPS URLs. Local files are copied into the chat so they remain available after the source changes. Images and videos appear inline; other files appear as download links.",
-    schema: attachmentSchema,
+    schema: sendAttachmentsSchema,
     async execute(input, context) {
-      const { attachments } = attachmentSchema.parse(input)
-      const resolved: DisplayAttachment[] = []
-      const copied: string[] = []
-      try {
-        for (const item of attachments) {
-          context.signal.throwIfAborted()
-          if (Boolean(item.path) === Boolean(item.url)) throw new Error("Each attachment needs exactly one path or url.")
-          if (item.url) {
-            const url = new URL(item.url)
-            if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw new Error("Attachment URLs must use HTTP or HTTPS without embedded credentials.")
-            const name = decodeURIComponent(url.pathname.split("/").pop() || "attachment")
-            const mimeType = Bun.file(name).type || "application/octet-stream"
-            const kind = mimeType === "image/svg+xml" ? "file" : item.kind ?? attachmentKind(mimeType)
-            resolved.push({ type: "attachment", url: url.href, name, kind, mimeType, size: null })
-            continue
-          }
-          const stored = await storeLocalAttachment(path.resolve(context.cwd, item.path!), context)
-          copied.push(stored.destination)
-          resolved.push(stored.attachment)
-        }
-        context.signal.throwIfAborted()
-        return {
-          content: [{ type: "text", text: `Displayed ${resolved.length} attachment${resolved.length === 1 ? "" : "s"}.` }],
-          structuredContent: { displayed: true, attachments: resolved },
-          transcriptContent: resolved,
-        }
-      } catch (error) {
-        await Promise.all(copied.map(file => rm(file, { force: true })))
-        throw error
+      const { attachments } = sendAttachmentsSchema.parse(input)
+      const { attachments: resolved } = await resolveAttachments(attachments, context)
+      return {
+        content: [{ type: "text", text: `Displayed ${resolved.length} attachment${resolved.length === 1 ? "" : "s"}.` }],
+        structuredContent: { displayed: true, attachments: resolved },
+        transcriptContent: resolved,
       }
     },
   },
