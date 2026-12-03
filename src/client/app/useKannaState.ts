@@ -11,6 +11,10 @@ import { getEditorPresetLabel, useTerminalPreferencesStore } from "../stores/ter
 import { useEffectiveEditorPreset } from "../components/open-external-menu"
 import { useChatInputStore } from "../stores/chatInputStore"
 import { generateUUID } from "../lib/utils"
+import { getViewedChatIds } from "../lib/lastViewedChats"
+import { resolveProjectNewChat } from "../lib/new-chat-resume"
+import { resolveForkBoundary, type ForkBoundary } from "../lib/fork-boundary"
+import { flattenSidebarThreads } from "../lib/thread-sections"
 import {
   findSidebarChat,
   getSidebarProjectGroups,
@@ -22,7 +26,7 @@ import {
   useSidebarReady,
   useSidebarStore,
 } from "../stores/sidebarStore"
-import type { BranchActionFailure, BranchActionSuccess, ChatSnapshot, HydratedTranscriptMessage, LocalProjectsSnapshot, SidebarChatRow, SidebarData, TranscriptOutlineEntry } from "../../shared/types"
+import type { BranchActionFailure, BranchActionSuccess, ChatSnapshot, ChatTurnFolds, HydratedTranscriptMessage, LocalProjectsSnapshot, SidebarChatRow, SidebarData, TranscriptOutlineEntry } from "../../shared/types"
 import type { AskUserQuestionItem } from "../components/messages/types"
 import type { OpenLocalLinkTarget } from "../components/messages/shared"
 import { useAppDialog } from "../components/ui/app-dialog"
@@ -34,6 +38,7 @@ import {
   getMostRecentlyActiveProjectId,
   getNewestRemainingChatId,
   getPreviousPrompt,
+  getProjectIdForChat,
   NEW_CHAT_OPTIMISTIC_SCOPE,
   reconcileOptimisticUserPrompts,
   resolveComposeIntent,
@@ -60,12 +65,14 @@ import {
 import { DEFAULT_TRANSCRIPT_WINDOW_ASSISTANT_MESSAGES } from "../../shared/transcript-window"
 import { CLOUD_WS_ENDPOINT_PATH, type CloudWsEndpointResponse } from "../../shared/cloud-api"
 import { KannaSocket, type SocketStatus } from "./socket"
+import { visibleCommandError, type ConnectionHealth } from "./connectionHealth"
 import { SIDEBAR_COLLAPSED_STORAGE_KEY } from "../lib/storageKeys"
 import { useAppSettingsSync } from "./useAppSettingsSync"
 import { useBackgroundChatSubscriptions } from "./useBackgroundChatSubscriptions"
 import { useChatCommands } from "./useChatCommands"
 import { useChatReadAnchor, type ChatReadAnchorState, type ReadAnchorLayoutSource } from "./useChatReadAnchor"
 import { useSendMessage } from "./useSendMessage"
+import { useTakeUpNextRun } from "../hooks/useComposer"
 import { useShareExport } from "./useShareExport"
 import { useUpdateRestart } from "./useUpdateRestart"
 import type { EditorOpenSettings, OpenExternalAction, TerminalPreset } from "../../shared/protocol"
@@ -181,6 +188,10 @@ export interface KannaState {
   hasOlderMessages: boolean
   /** Every user prompt in the chat, loaded or not (see shared/transcript-window.ts). */
   transcriptOutline: TranscriptOutlineEntry[]
+  /** The server's turn folds; absent from a server that does not fold. */
+  turnFolds: ChatTurnFolds | undefined
+  /** On a fork whose copied history is loaded: where it ends. */
+  forkBoundary: ForkBoundary | null
   /** Widen the window toward the start; the rows arrive on the subscription. */
   loadOlderMessages: (options?: { untilMessageId?: string; all?: boolean }) => Promise<void>
   isLoadingOlderMessages: boolean
@@ -189,6 +200,8 @@ export interface KannaState {
   appSettings: AppSettingsSnapshot | null
   llmProvider: LlmProviderSnapshot | null
   connectionStatus: SocketStatus
+  /** What to tell a person about the connection: quiet while reconnecting, loud once lost. */
+  connectionHealth: ConnectionHealth
   sidebarReady: boolean
   localProjectsReady: boolean
   commandError: string | null
@@ -226,6 +239,13 @@ export interface KannaState {
    */
   activeChatStarted: boolean
   handleCreateChat: (projectId: string) => Promise<void>
+  /**
+   * A click on a project, as against on something that says New Chat: the
+   * chat in it last viewed here, and failing that its new chat page, which
+   * is the one already being written if there is one
+   * (`resolveProjectNewChat`), and a fresh chat if not.
+   */
+  handleOpenProjectNewChat: (projectId: string) => void
   handleForkChat: (chat: SidebarChatRow) => Promise<void>
   handleOpenLocalProject: (localPath: string) => Promise<void>
   handleCreateProject: (project: ProjectRequest) => Promise<void>
@@ -243,7 +263,7 @@ export interface KannaState {
   handleSend: (content: string, options?: { provider?: AgentProvider; model?: string; modelOptions?: ModelOptions; planMode?: boolean; autoPlan?: boolean }) => Promise<void>
   handleSteerQueuedMessage: (queuedMessageId: string) => Promise<void>
   handleRemoveQueuedMessage: (queuedMessageId: string) => Promise<void>
-  handleCancel: () => Promise<void>
+  handleCancel: (options?: { cascade?: boolean }) => Promise<void>
   handleStopDraining: () => Promise<void>
   handleRenameChat: (chat: SidebarChatRow) => Promise<void>
   handleRenameProject: (target: string | { localPath: string }, sidebarTitle: string | undefined, realTitle: string) => Promise<void>
@@ -293,6 +313,7 @@ export function useKannaState(activeChatId: string | null): KannaState {
   const transcriptCacheWriter = useMemo(() => createTranscriptCacheWriter(), [])
   const [projectDiffSnapshots, setProjectDiffSnapshots] = useState<Record<string, ChatDiffSnapshot | null>>({})
   const [connectionStatus, setConnectionStatus] = useState<SocketStatus>("connecting")
+  const [connectionHealth, setConnectionHealth] = useState<ConnectionHealth>("connecting")
   const sidebarReady = useSidebarReady()
   const [localProjectsReady, setLocalProjectsReady] = useState(false)
   const [chatReady, setChatReady] = useState(false)
@@ -338,6 +359,7 @@ export function useKannaState(activeChatId: string | null): KannaState {
   )
 
   useEffect(() => socket.onStatus(setConnectionStatus), [socket])
+  useEffect(() => socket.onHealth(setConnectionHealth), [socket])
 
   // Straight into the store, never into React state: a running turn moves a
   // sidebar field several times a second, and holding the snapshot here would
@@ -769,6 +791,13 @@ export function useKannaState(activeChatId: string | null): KannaState {
   const previousPrompt = useMemo(() => getPreviousPrompt(messages), [messages])
   const latestToolIds = useMemo(() => getLatestToolIds(messages), [messages])
   const runtime = activeChatSnapshot?.runtime ?? null
+  useTakeUpNextRun(runtime)
+  const forkBoundary = useMemo(
+    () => (activeChatSnapshot
+      ? resolveForkBoundary(activeChatSnapshot.runtime.forkedFrom, activeChatSnapshot.messages, activeChatSnapshot.startIndex, messages)
+      : null),
+    [activeChatSnapshot, messages],
+  )
   const queuedMessages = activeChatSnapshot?.queuedMessages ?? EMPTY_QUEUED_MESSAGES
   const optimisticRuntimeStatus = optimisticProcessing?.scopeId === optimisticScopeId && (!runtime || hasNoTurnStatus(runtime.status))
     ? "starting"
@@ -886,12 +915,26 @@ export function useKannaState(activeChatId: string | null): KannaState {
   // (`chat.create` takes it), and `startedChat` is what the page is drawn from
   // until the chat's snapshot arrives. Nothing else is assumed: the sidebar
   // row comes with the server's push, as it always did.
-  const createChatForProject = useCallback((projectId: string) => {
+  //
+  // `carryDraftFrom` names a new chat that is gone and left a draft behind
+  // (`resolveProjectNewChat`). The draft, and the model it was being written
+  // for, come over to this chat before its page is up, so the composer mounts
+  // holding them.
+  const createChatForProject = useCallback((projectId: string, options?: { carryDraftFrom?: string }) => {
     const chatPreferences = useChatPreferencesStore.getState()
-    const sourceComposerState = activeChatId
-      ? chatPreferences.getComposerState(activeChatId)
-      : chatPreferences.getComposerState(NEW_CHAT_COMPOSER_ID)
+    const chatInput = useChatInputStore.getState()
+    const carriedFrom = options?.carryDraftFrom
+    const sourceComposerState = carriedFrom && chatPreferences.chatStates[carriedFrom]
+      ? chatPreferences.getComposerState(carriedFrom)
+      : activeChatId
+        ? chatPreferences.getComposerState(activeChatId)
+        : chatPreferences.getComposerState(NEW_CHAT_COMPOSER_ID)
     const chatId = generateUUID()
+    if (carriedFrom) {
+      chatInput.moveDraft(carriedFrom, chatId)
+      chatInput.forgetStartedChat(carriedFrom)
+    }
+    chatInput.rememberStartedChat(chatId, projectId)
     const cameFrom = `${window.location.pathname}${window.location.search}`
     const sentAt = performance.now()
     // Sent before the navigation, so it is on the wire ahead of everything the
@@ -902,7 +945,11 @@ export function useKannaState(activeChatId: string | null): KannaState {
     const created = socket.command<{ chatId: string }>({ type: "chat.create", projectId, chatId }).then((result) => {
       recordClientPerformance("chat_create_ack_ms", performance.now() - sentAt)
       if (result.chatId === chatId) return
-      // A server from before it took an id made its own. Follow it there.
+      // A server from before it took an id made its own. Follow it there,
+      // with whatever has been typed by now.
+      chatInput.moveDraft(chatId, result.chatId)
+      chatInput.forgetStartedChat(chatId)
+      chatInput.rememberStartedChat(result.chatId, projectId)
       chatPreferences.initializeComposerForChat(result.chatId, { sourceState: sourceComposerState })
       setStartedChat((current) => (current?.chatId === chatId ? { chatId: result.chatId, projectId } : current))
       setPendingChatId((current) => (current === chatId ? result.chatId : current))
@@ -987,6 +1034,48 @@ export function useKannaState(activeChatId: string | null): KannaState {
     await startChatFromIntent({ kind: "project_id", projectId })
   }, [startChatFromIntent])
 
+  // A click on a project goes back to the chat in it last viewed here.
+  // Clicking away from a new chat and clicking its project again comes back
+  // to what was being written. Nothing is made when the chat is still there,
+  // and the page is drawn from what the sidebar already says of it. See
+  // `resolveProjectNewChat` for which chat, and for what makes one instead.
+  const handleOpenProjectNewChat = useCallback((projectId: string) => {
+    const sidebar = useSidebarStore.getState()
+    const chatInput = useChatInputStore.getState()
+    const group = sidebar.data.projectGroups.find((item) => item.groupKey === projectId)
+    const decision = resolveProjectNewChat({
+      entry: "project",
+      projectId,
+      projectThreads: group ? flattenSidebarThreads({ projectGroups: [group] }) : [],
+      isListed: sidebar.ready
+        ? (chatId) => getProjectIdForChat(sidebar.data.projectGroups, chatId) !== null
+        : null,
+      drafts: {
+        text: chatInput.drafts,
+        attachments: chatInput.attachmentDrafts,
+        touchedAt: chatInput.draftTouchedAt,
+        startedAt: chatInput.draftStartedAt,
+      },
+      startedChats: chatInput.startedChats,
+      startingChatIds: startingChatIdsRef.current,
+      viewedChatIds: getViewedChatIds(projectId),
+    })
+    if (decision.kind !== "open") {
+      createChatForProject(projectId, decision.kind === "carry" ? { carryDraftFrom: decision.fromChatId } : undefined)
+      return
+    }
+    // One whose `chat.create` has not been answered is not in the sidebar
+    // yet, so its page is still drawn from `startedChat`, which a chat
+    // started since may have taken over.
+    if (startingChatIdsRef.current.has(decision.chatId)) {
+      setPendingChatId(decision.chatId)
+      setStartedChat({ chatId: decision.chatId, projectId })
+    }
+    setSelectedProjectId(projectId)
+    navigate(`/chat/${decision.chatId}`)
+    setCommandError(null)
+  }, [createChatForProject, navigate])
+
   const handleForkChat = useCallback(async (chat: SidebarChatRow) => {
     try {
       const result = await socket.command<{ chatId: string }>({
@@ -1061,6 +1150,9 @@ export function useKannaState(activeChatId: string | null): KannaState {
     if (!confirmed) return
     try {
       await socket.command({ type: "chat.delete", chatId: chat.chatId })
+      // Put away on purpose: a draft left in it is not to come back when its
+      // project is next clicked (`resolveProjectNewChat`).
+      useChatInputStore.getState().forgetStartedChat(chat.chatId)
       if (chat.chatId === activeChatId) {
         const nextChatId = getNewestRemainingChatId(getSidebarProjectGroups(), chat.chatId)
         navigate(nextChatId ? `/chat/${nextChatId}` : "/")
@@ -1082,6 +1174,8 @@ export function useKannaState(activeChatId: string | null): KannaState {
   const handleArchiveChat = useCallback(async (chat: SidebarChatRow) => {
     try {
       await socket.command({ type: "chat.archive", chatId: chat.chatId })
+      // As for a delete: archiving a chat with no messages is one.
+      useChatInputStore.getState().forgetStartedChat(chat.chatId)
       if (chat.chatId === activeChatId) {
         const nextChatId = getNewestRemainingChatId(getSidebarProjectGroups(), chat.chatId)
         navigate(nextChatId ? `/chat/${nextChatId}` : "/")
@@ -1252,6 +1346,8 @@ export function useKannaState(activeChatId: string | null): KannaState {
       ?? (cachedTranscript?.chatId === activeChatId ? cachedTranscript.startIndex : 0)
     ) > 0,
     transcriptOutline: activeChatSnapshot?.outline ?? EMPTY_OUTLINE,
+    turnFolds: activeChatSnapshot?.turnFolds,
+    forkBoundary,
     loadOlderMessages,
     isLoadingOlderMessages,
     chatDiffSnapshot,
@@ -1259,9 +1355,10 @@ export function useKannaState(activeChatId: string | null): KannaState {
     appSettings,
     llmProvider,
     connectionStatus,
+    connectionHealth,
     sidebarReady,
     localProjectsReady,
-    commandError,
+    commandError: visibleCommandError(commandError, connectionHealth),
     startingLocalPath,
     sidebarCollapsed,
     messages,
@@ -1286,6 +1383,7 @@ export function useKannaState(activeChatId: string | null): KannaState {
     expandSidebar,
     activeChatStarted,
     handleCreateChat,
+    handleOpenProjectNewChat,
     handleForkChat,
     handleOpenLocalProject,
     handleCreateProject,

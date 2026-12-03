@@ -9,6 +9,8 @@ import { createChatCommands } from "./chat-commands"
 import { EventStore } from "./event-store"
 import type { HarnessEvent, HarnessTurn } from "./harness-types"
 import { KannaToolRuntime } from "./kanna-tools"
+import { buildKannaSystemInstructions } from "./harness-instructions"
+import { buildKannaAgentId } from "./attribution"
 import { ChatOrchestrator, MAX_CHAT_DEPTH, MAX_LIVE_CHATS } from "./orchestrator"
 import type { ChatChange } from "./chat-commands"
 import { deriveChatSnapshot, deriveSidebarData } from "./read-models"
@@ -16,7 +18,6 @@ import { timestamped } from "./transcript"
 import { splitTranscriptEntry } from "./transcript-payloads"
 import type { TranscriptEntry } from "../shared/types"
 import { stripSystemMessages } from "../shared/message-preview"
-import { attachDelegationBlock, DELEGATION_BLOCK } from "../shared/delegation-block"
 
 /**
  * These run the real coordinator and the real store against a provider whose
@@ -29,6 +30,9 @@ interface FakeTurn {
   content: string
   planMode: boolean
   delegator?: boolean
+  model?: string
+  effort?: string
+  skipPlanApproval?: boolean
   events: AsyncQueue<HarnessEvent>
   open: boolean
 }
@@ -39,10 +43,11 @@ class FakeCodex {
   async startSession() {}
   stopSession() {}
   stopAll() {}
+  getSessionPids() { return new Map<string, number>() }
   getResourceCounts() { return {} }
 
-  async startTurn(args: { chatId: string; content: string; planMode: boolean; delegator?: boolean }): Promise<HarnessTurn> {
-    const turn: FakeTurn = { chatId: args.chatId, content: args.content, planMode: args.planMode, delegator: args.delegator, events: new AsyncQueue(), open: true }
+  async startTurn(args: { chatId: string; content: string; model?: string; effort?: string; planMode: boolean; delegator?: boolean; skipPlanApproval?: boolean }): Promise<HarnessTurn> {
+    const turn: FakeTurn = { chatId: args.chatId, content: args.content, model: args.model, effort: args.effort, planMode: args.planMode, delegator: args.delegator, skipPlanApproval: args.skipPlanApproval, events: new AsyncQueue(), open: true }
     this.turns.push(turn)
     const end = () => {
       turn.open = false
@@ -60,6 +65,11 @@ class FakeCodex {
 
   turnsFor(chatId: string) {
     return this.turns.filter((turn) => turn.chatId === chatId)
+  }
+
+  /** Puts an entry in the chat's open turn, as the provider streaming it. */
+  emit(chatId: string, entry: TranscriptEntry) {
+    this.turn(chatId).events.push({ type: "transcript", entry })
   }
 
   finish(chatId: string, text: string) {
@@ -91,7 +101,14 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup()
 })
 
-async function setup(options?: { closeOutGraceMs?: number }) {
+/** A Grok harness whose turns end at once: Grok is the provider without the Kanna tools. */
+const fakeGrok = {
+  async startTurn(): Promise<HarnessTurn> {
+    return { provider: "grok", stream: (async function* () {})(), interrupt: async () => {}, close: () => {} }
+  },
+}
+
+async function setup(options?: { closeOutGraceMs?: number; delegatorMode?: boolean }) {
   const dataDir = await mkdtemp(path.join(tmpdir(), "kanna-orchestrator-data-"))
   const projectDir = await mkdtemp(path.join(tmpdir(), "kanna-orchestrator-project-"))
   const store = new EventStore(dataDir)
@@ -102,14 +119,17 @@ async function setup(options?: { closeOutGraceMs?: number }) {
     store,
     onStateChange: () => {},
     codexManager: codex as never,
+    grokManager: fakeGrok as never,
     generateTitle: async () => ({ title: null, usedFallback: true, failureMessage: null }),
   })
   let clock: number | null = null
+  let delegatorMode = options?.delegatorMode ?? false
   const pushes: ChatChange[] = []
+  const commands = createChatCommands({ store, agent, analytics: NoopAnalyticsReporter, delegatorMode: () => delegatorMode })
   const orchestrator = new ChatOrchestrator({
     store,
     agent,
-    commands: createChatCommands({ store, agent, analytics: NoopAnalyticsReporter }),
+    commands,
     push: (change) => { pushes.push(change) },
     now: () => clock ?? Date.now(),
     closeOutGraceMs: options?.closeOutGraceMs,
@@ -139,9 +159,11 @@ async function setup(options?: { closeOutGraceMs?: number }) {
     codex,
     agent,
     orchestrator,
+    commands,
     pushes,
     userChat,
     setClock: (value: number) => { clock = value },
+    setDelegatorMode: (on: boolean) => { delegatorMode = on },
     prompts: (chatId: string) => store.getMessages(chatId).filter((entry) => entry.kind === "user_prompt"),
   }
 }
@@ -280,13 +302,14 @@ describe("sub-chats", () => {
     await until(() => codex.turnsFor(child.chatId).length === 2, "the middle chat to wake")
     codex.finish(child.chatId, "All of it is done.")
     await until(() => store.getQueuedMessages(root)[0]?.content.includes("All of it is done.") === true, "the report to the top")
-    // The top chat had not read the first report, so the second takes its
-    // place: one message, the chat named once, as it stands now.
+    // The top chat had not read the first report, so the second is added to
+    // it: one message, with each turn's reply in the order they came.
     expect(store.getQueuedMessages(root)).toHaveLength(1)
     expect(store.getQueuedMessages(root)[0]).toMatchObject({ source: { kind: "report", chatIds: [child.chatId] } })
-    expect(store.getQueuedMessages(root)[0]!.content).toContain("Sub-chat completed:")
-    expect(store.getQueuedMessages(root)[0]!.content).not.toContain("Not its last word")
-    expect(stripSystemMessages(store.getQueuedMessages(root)[0]!.content)).toBe("All of it is done.")
+    const merged = store.getQueuedMessages(root)[0]!.content
+    expect(merged.indexOf("Not its last word")).toBeGreaterThan(-1)
+    expect(merged.indexOf("Sub-chat completed:")).toBeGreaterThan(merged.indexOf("Not its last word"))
+    expect(stripSystemMessages(merged)).toBe("Handed off.\n\n---\n\nAll of it is done.")
     expect(store.getChat(child.chatId)).not.toHaveProperty("reportOwed")
     expect(store.getChat(child.chatId)).not.toHaveProperty("reportedThrough")
   })
@@ -414,9 +437,8 @@ describe("waiting on a subagent", () => {
     expect(codex.turnsFor(root)).toHaveLength(1)
   })
 
-  test("an agent sees a chat waiting on its provider's background task, and a wait holds for it", async () => {
+  test("an agent sees a chat waiting on its provider's background task, until the task ends", async () => {
     const { orchestrator, codex, agent, userChat } = await setup()
-    const root = await userChat()
     const other = await userChat("run the tests")
     codex.finish(other, "The tests are running in the background.")
     await until(() => orchestrator.readChat({ chatId: other }).chat.status === "completed")
@@ -427,16 +449,8 @@ describe("waiting on a subagent", () => {
     expect(orchestrator.listChats({ status: "waiting_on_subagent" }).chats.map((chat) => chat.chatId)).toEqual([other])
     expect(agent.getChatStatuses().get(other)).toBe("waiting_on_subagent")
 
-    let returned = false
-    const waiting = orchestrator.waitForChats(root, { chatIds: [other], timeoutMs: 5_000 }).then((result) => {
-      returned = true
-      return result
-    })
-    await Bun.sleep(30)
-    expect(returned).toBe(false)
-
     agent.applySubagentActivity(other, { kind: "stopped", id: "a1", failed: false })
-    expect(await waiting).toMatchObject({ timedOut: false, chats: [{ chatId: other, status: "completed" }] })
+    expect(orchestrator.readChat({ chatId: other }).chat.status).toBe("completed")
     expect(agent.getChatStatuses().has(other)).toBe(false)
   })
 
@@ -466,7 +480,6 @@ describe("waiting on a subagent", () => {
 
   test("a chat that left a shell running reads as finished, to the user and to an agent", async () => {
     const { orchestrator, codex, store, agent, userChat } = await setup()
-    const root = await userChat()
     const other = await userChat("start the dev server")
     agent.applySubagentActivity(other, { kind: "started", id: "sh1", type: "shell", label: "bun run dev", stoppable: true })
     codex.finish(other, "The dev server is up on :5173.")
@@ -483,10 +496,6 @@ describe("waiting on a subagent", () => {
     // An agent is told the same thing the sidebar shows, and is not kept waiting.
     expect(orchestrator.readChat({ chatId: other }).chat.status).toBe("completed")
     expect(orchestrator.listChats({ status: "waiting_on_subagent" }).chats).toEqual([])
-    expect(await orchestrator.waitForChats(root, { chatIds: [other], timeoutMs: 5_000 })).toMatchObject({
-      timedOut: false,
-      chats: [{ chatId: other, status: "completed", finalMessage: "The dev server is up on :5173." }],
-    })
   })
 
   test("a shell beside a real subagent: the chat waits on the subagent, and stops waiting when it ends", async () => {
@@ -506,7 +515,6 @@ describe("waiting on a subagent", () => {
 
   test("a chat that left a monitor running reads as finished, to the user and to an agent", async () => {
     const { orchestrator, codex, store, agent, userChat } = await setup()
-    const root = await userChat()
     const other = await userChat("watch CI")
     agent.applySubagentActivity(other, { kind: "started", id: "m1", type: "monitor", label: "Watch CI", stoppable: true })
     codex.finish(other, "Watching the run.")
@@ -518,10 +526,6 @@ describe("waiting on a subagent", () => {
     expect(row).toMatchObject({ status: "idle", unread: true })
     expect(orchestrator.readChat({ chatId: other }).chat.status).toBe("completed")
     expect(orchestrator.listChats({ status: "waiting_on_subagent" }).chats).toEqual([])
-    expect(await orchestrator.waitForChats(root, { chatIds: [other], timeoutMs: 5_000 })).toMatchObject({
-      timedOut: false,
-      chats: [{ chatId: other, status: "completed", finalMessage: "Watching the run." }],
-    })
     // The monitor is still there to see, and to stop.
     expect(agent.getSubagents(other)).toMatchObject([{ id: "m1", type: "monitor", status: "running", stoppable: true }])
   })
@@ -557,10 +561,13 @@ describe("waiting on a subagent", () => {
     const child = await orchestrator.createChat(root, { message: "coordinate" })
     const grandchild = await orchestrator.createChat(child.chatId, { message: "legwork" })
     for (const chatId of [grandchild.chatId, child.chatId, root]) codex.finish(chatId, "ok")
-    // Each report wakes the chat above it once.
+    // The report from below starts the middle chat's next turn at once, so
+    // the reply of the turn before goes up on its own, then the last one.
     await until(() => codex.turnsFor(child.chatId).length === 2)
     codex.finish(child.chatId, "ok")
     await until(() => codex.turnsFor(root).length === 2)
+    codex.finish(root, "ok")
+    await until(() => codex.turnsFor(root).length === 3)
     codex.finish(root, "ok")
     await until(() => agent.getChatStatuses().size === 0, "everything to come to rest")
 
@@ -570,71 +577,6 @@ describe("waiting on a subagent", () => {
     await until(() => codex.turnsFor(grandchild.chatId).length === 2)
     expect(agent.getChatStatuses().get(root)).toBe("waiting_on_subagent")
     expect(pushes).toContainEqual({ sidebar: true, chatIds: [child.chatId, root] })
-  })
-})
-
-describe("wait_for_chats", () => {
-  test("returns the result and keeps it from arriving a second time", async () => {
-    const { orchestrator, codex, store, userChat } = await setup()
-    const root = await userChat()
-    const child = await orchestrator.createChat(root, { message: "look it up" })
-    const waiting = orchestrator.waitForChats(root, { chatIds: [child.chatId], timeoutMs: 5_000 })
-    codex.finish(child.chatId, "The answer is 42.")
-    const result = await waiting
-
-    expect(result).toMatchObject({ timedOut: false, chats: [{ chatId: child.chatId, status: "completed", finalMessage: "The answer is 42." }] })
-    await Bun.sleep(30)
-    expect(store.getQueuedMessages(root)).toHaveLength(0)
-    expect(store.getChat(child.chatId)?.reportOwed).toBeUndefined()
-  })
-
-  test("a timeout stops nothing, and the result still comes as a message", async () => {
-    const { orchestrator, codex, store, userChat } = await setup()
-    const root = await userChat()
-    const child = await orchestrator.createChat(root, { message: "slow work" })
-    const result = await orchestrator.waitForChats(root, { chatIds: [child.chatId], timeoutMs: 20 })
-    expect(result).toMatchObject({ timedOut: true, chats: [{ status: "running" }] })
-    expect(codex.turn(child.chatId).open).toBe(true)
-
-    codex.finish(child.chatId, "finally")
-    await until(() => store.getQueuedMessages(root).length === 1, "the report")
-  })
-
-  test("a result already queued as a report is taken back out", async () => {
-    const { orchestrator, codex, store, userChat } = await setup()
-    const root = await userChat()
-    const child = await orchestrator.createChat(root, { message: "quick" })
-    codex.finish(child.chatId, "done already")
-    await until(() => store.getQueuedMessages(root).length === 1)
-
-    const result = await orchestrator.waitForChats(root, { chatIds: [child.chatId] })
-    expect(result.chats[0]).toMatchObject({ status: "completed", finalMessage: "done already" })
-    expect(store.getQueuedMessages(root)).toHaveLength(0)
-  })
-
-  test("any returns on the first to finish", async () => {
-    const { orchestrator, codex, userChat } = await setup()
-    const root = await userChat()
-    const fast = await orchestrator.createChat(root, { message: "fast" })
-    const slow = await orchestrator.createChat(root, { message: "slow" })
-    const waiting = orchestrator.waitForChats(root, { chatIds: [fast.chatId, slow.chatId], mode: "any", timeoutMs: 5_000 })
-    codex.finish(fast.chatId, "fast done")
-    const result = await waiting
-    expect(result.timedOut).toBe(false)
-    expect(result.chats.map((chat) => chat.status)).toEqual(["completed", "running"])
-  })
-
-  test("a caller cancelled mid-wait still gets the result as a message", async () => {
-    const { orchestrator, codex, store, userChat } = await setup()
-    const root = await userChat()
-    const child = await orchestrator.createChat(root, { message: "work" })
-    const abort = new AbortController()
-    const waiting = orchestrator.waitForChats(root, { chatIds: [child.chatId], timeoutMs: 5_000 }, abort.signal)
-    abort.abort()
-    await expect(waiting).rejects.toThrow("Cancelled")
-
-    codex.finish(child.chatId, "late result")
-    await until(() => store.getQueuedMessages(root).length === 1, "the report")
   })
 })
 
@@ -757,6 +699,55 @@ describe("messages between chats", () => {
     expect(store.getChat(other)?.reportOwed).toBeUndefined()
   })
 
+  test("a title renames the chat for its new work before the message goes, and the sidebar hears of it", async () => {
+    const { orchestrator, codex, store, pushes, userChat, prompts } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "audit the parser", title: "Parser audit" })
+    expect(store.getChat(child.chatId)?.title).toBe("Parser audit")
+    codex.finish(child.chatId, "Audited.")
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed")
+
+    pushes.length = 0
+    const sent = await orchestrator.sendMessage(root, { chatId: child.chatId, message: "now fix the lexer", title: "Lexer fix" })
+    expect(sent).toMatchObject({ title: "Lexer fix", titleChanged: true })
+    expect(store.getChat(child.chatId)?.title).toBe("Lexer fix")
+    // Pushed on its own, ahead of the send's.
+    expect(pushes[0]).toEqual({ sidebar: true, chatIds: [child.chatId] })
+    await until(() => prompts(child.chatId).length === 2, "the message")
+    // A follow-up passes the title it has: kept, and the result says so.
+    pushes.length = 0
+    const kept = await orchestrator.sendMessage(root, { chatId: child.chatId, message: "and the tests", title: "Lexer fix" })
+    expect(kept).toMatchObject({ title: "Lexer fix", titleChanged: false })
+    // The send's own push only: no rename went ahead of it.
+    expect(pushes.filter((push) => JSON.stringify(push) === JSON.stringify({ sidebar: true, chatIds: [child.chatId] }))).toHaveLength(1)
+  })
+
+  test("fork_chat names the fork for its new work, and leaves the original as it was", async () => {
+    const { orchestrator, codex, store, userChat } = await setup()
+    const root = await userChat()
+    const source = await orchestrator.createChat(root, { message: "audit the parser", title: "Parser audit" })
+    codex.turn(source.chatId).events.push({ type: "session_token", sessionToken: "thread-1" })
+    codex.finish(source.chatId, "Audited.")
+    await until(() => orchestrator.readChat({ chatId: source.chatId }).chat.status === "completed")
+    const fork = await orchestrator.forkChat(root, { chatId: source.chatId, title: "Lexer fix" })
+    expect(fork).toMatchObject({ title: "Lexer fix", forkedFromChatId: source.chatId })
+    expect(store.getChat(source.chatId)?.title).toBe("Parser audit")
+  })
+
+  test("a title renames only a sub-chat of the sender: one it adopts here, never the user's chat it merely messages", async () => {
+    const { orchestrator, store, userChat } = await setup()
+    const root = await userChat()
+    const other = await userChat("something else")
+    const before = store.getChat(other)?.title
+    const plain = await orchestrator.sendMessage(root, { chatId: other, message: "rebase when done", title: "Rebase" })
+    expect(store.getChat(other)?.title).toBe(before)
+    expect(plain.note).toContain("Not renamed")
+
+    const adopted = await orchestrator.sendMessage(root, { chatId: other, message: "and push", title: "Rebase and push", adopt: true })
+    expect(store.getChat(other)?.title).toBe("Rebase and push")
+    expect(adopted).not.toHaveProperty("note")
+  })
+
   test("steer delivery interrupts the turn in progress", async () => {
     const { orchestrator, codex, userChat } = await setup()
     const root = await userChat()
@@ -793,14 +784,16 @@ describe("reading and updating", () => {
     expect(orchestrator.listChats({ status: "completed" }).chats).toHaveLength(1)
 
     const read = orchestrator.readChat({ chatId: child.chatId })
-    expect(read.entries.map((entry) => [entry.role, entry.text])).toEqual([
-      ["user", "check the session code"],
-      ["assistant", "The cookie is never refreshed."],
+    expect(read.entries.map((entry) => [entry.kind, entry.text])).toEqual([
+      ["user_prompt", "check the session code"],
+      ["assistant_text", "The cookie is never refreshed."],
     ])
     expect(read.entries[0]!.from).toEqual({ kind: "agent", chatId: root })
-    // Reading on from the cursor returns only what came after it.
-    expect(orchestrator.readChat({ chatId: child.chatId, after: read.nextCursor }).entries).toEqual([])
-    expect(orchestrator.readChat({ chatId: child.chatId, after: -1, limit: 1 })).toMatchObject({ hasMore: true, entries: [{ role: "user" }] })
+    expect(read.entries[1]!.final).toBe(true)
+    // Reading on from the last entry returns only what came after it.
+    expect(orchestrator.readChat({ chatId: child.chatId, after: read.entries[1]!.index }).entries).toEqual([])
+    expect(orchestrator.readChat({ chatId: child.chatId, after: -1, limit: 1 }))
+      .toMatchObject({ next: { after: read.entries[0]!.index }, entries: [{ kind: "user_prompt" }] })
     expect(orchestrator.readChat({ chatId: root }).subchats.map((chat) => chat.chatId)).toEqual([child.chatId])
   })
 
@@ -833,12 +826,225 @@ describe("reading and updating", () => {
   })
 })
 
+describe("replies in full", () => {
+  test("a reply longer than the old 6,000-character cap reaches the parent whole", async () => {
+    const { orchestrator, codex, store, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "write the design doc" })
+    const doc = Array.from({ length: 800 }, (_, line) => `Line ${line}: the parser keeps a stack of open blocks.`).join("\n")
+    expect(doc.length).toBeGreaterThan(20_000)
+    codex.finish(child.chatId, doc)
+    await until(() => store.getQueuedMessages(root).length === 1, "the report")
+    const report = store.getQueuedMessages(root)[0]!.content
+    expect(stripSystemMessages(report)).toBe(doc)
+    expect(report).not.toContain("read_chat reads the rest")
+  })
+
+  test("past the safety limit the report says so, and read_chat reads the rest from where it stopped", async () => {
+    const { orchestrator, codex, store, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "dump the log" })
+    const log = "x".repeat(50_000) + "y".repeat(12_345)
+    codex.finish(child.chatId, log)
+    await until(() => store.getQueuedMessages(root).length === 1, "the report")
+    const report = store.getQueuedMessages(root)[0]!.content
+    expect(stripSystemMessages(report)).toBe(`${"x".repeat(50_000)}…`)
+    expect(report).toContain("Its reply is 62,345 characters")
+    const resume = JSON.parse(/read_chat reads the rest: (\{.*\})\./.exec(report)![1]!)
+    expect(resume).toMatchObject({ chatId: child.chatId, textOffset: 50_000 })
+
+    const rest = orchestrator.readChat(resume)
+    expect(rest.entries).toHaveLength(1)
+    expect(rest.entries[0]).toMatchObject({ kind: "assistant_text", text: "y".repeat(12_345), truncated: true, textOffset: 50_000, totalChars: 62_345 })
+  })
+
+  test("a follow-up queued behind a busy sub-chat does not swallow the reply before it", async () => {
+    const { orchestrator, codex, store, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "audit the parser" })
+    const queued = await orchestrator.sendMessage(root, { chatId: child.chatId, message: "then check the lexer" })
+    expect(queued.started).toBe(false)
+
+    codex.finish(child.chatId, "Parser: two bugs.")
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the follow-up's turn")
+    // It went up as the next turn started, marked as one the chat went on from.
+    await until(() => store.getQueuedMessages(root)[0]?.content.includes("Parser: two bugs.") === true, "the first reply")
+    expect(store.getQueuedMessages(root)[0]!.content).toContain("Sub-chat running:")
+    expect(store.getQueuedMessages(root)[0]!.content).toContain("went straight on into another turn")
+    expect(store.getChat(child.chatId)).toMatchObject({ reportOwed: true, reportedThrough: store.getChat(child.chatId)!.lastTurnEndedAt })
+
+    codex.finish(child.chatId, "Lexer: clean.")
+    await until(() => store.getQueuedMessages(root)[0]?.content.includes("Lexer: clean.") === true, "the second reply")
+    expect(store.getQueuedMessages(root)).toHaveLength(1)
+    const report = store.getQueuedMessages(root)[0]!
+    expect(report).toMatchObject({ source: { kind: "report", chatIds: [child.chatId] } })
+    expect(stripSystemMessages(report.content)).toBe("Parser: two bugs.\n\n---\n\nLexer: clean.")
+    expect(report.content).toContain("Sub-chat completed:")
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportOwed")
+
+    // The parent hears each once, in one turn.
+    codex.finish(root, "Started the audit.")
+    await until(() => codex.turnsFor(root).length === 2, "the report's turn")
+    for (const reply of ["Parser: two bugs.", "Lexer: clean."]) expect(codex.turn(root).content.split(reply)).toHaveLength(2)
+    codex.finish(root, "Noted.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed", "the parent to come to rest")
+    expect(codex.turnsFor(root)).toHaveLength(2)
+  })
+
+  test("a parent at rest is woken by each reply of a queued follow-up", async () => {
+    const { orchestrator, codex, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "audit the parser" })
+    await orchestrator.sendMessage(root, { chatId: child.chatId, message: "then check the lexer" })
+    codex.finish(root, "Asked for both.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "waiting_on_subchats", "the parent to go idle")
+
+    codex.finish(child.chatId, "Parser: two bugs.")
+    await until(() => codex.turnsFor(root).length === 2, "the first reply's turn")
+    expect(codex.turn(root).content).toContain("Parser: two bugs.")
+    codex.finish(root, "Noted the parser.")
+    codex.finish(child.chatId, "Lexer: clean.")
+    await until(() => codex.turnsFor(root).length === 3, "the second reply's turn")
+    expect(codex.turn(root).content).toContain("Lexer: clean.")
+    expect(codex.turn(root).content).not.toContain("Parser: two bugs.")
+  })
+
+  test("a message queued behind a turn its sender did not ask for reports only its own turn", async () => {
+    const { orchestrator, codex, store, userChat } = await setup()
+    const root = await userChat()
+    const other = await userChat("the user's own work")
+    await orchestrator.sendMessage(root, { chatId: other, message: "when you are done, rebase", adopt: true })
+
+    codex.finish(other, "The user's answer.")
+    await until(() => codex.turnsFor(other).length === 2, "the queued message's turn")
+    codex.finish(other, "Rebased.")
+    await until(() => store.getQueuedMessages(root).length === 1, "the report")
+    expect(stripSystemMessages(store.getQueuedMessages(root)[0]!.content)).toBe("Rebased.")
+  })
+})
+
+describe("reading a chat", () => {
+  async function chatWithHistory() {
+    const context = await setup()
+    const { orchestrator, codex, userChat } = context
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "write the file" })
+    const body = "const parser = true\n".repeat(1_000)
+    codex.emit(child.chatId, timestamped({ kind: "assistant_text", text: "Writing it now." }))
+    codex.emit(child.chatId, timestamped({ kind: "tool_call", tool: { kind: "tool", toolKind: "write_file", toolName: "Write", toolId: "w1", input: { filePath: "parser.ts", content: body } } } as TranscriptEntry))
+    codex.emit(child.chatId, timestamped({ kind: "tool_result", toolId: "w1", content: "Wrote 1000 lines to parser.ts" } as TranscriptEntry))
+    codex.finish(child.chatId, "Done: parser.ts is written.")
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed", "the first turn")
+    await orchestrator.sendMessage(root, { chatId: child.chatId, message: "now test it" })
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the second turn")
+    codex.emit(child.chatId, timestamped({ kind: "assistant_text", text: "Running the tests." }))
+    codex.finish(child.chatId, "All tests pass.")
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed", "the second turn to end")
+    return { ...context, child: child.chatId, body }
+  }
+
+  test("an entry far past the old 4,000-character clip comes back whole", async () => {
+    const { orchestrator, codex, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "write it all out" })
+    const long = "word ".repeat(6_000)
+    codex.finish(child.chatId, long)
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed")
+    const read = orchestrator.readChat({ chatId: child.chatId })
+    const entry = read.entries.find((candidate) => candidate.kind === "assistant_text")!
+    expect(entry.text).toBe(long)
+    expect(entry).not.toHaveProperty("truncated")
+    expect(read).not.toHaveProperty("next")
+  })
+
+  test("kinds pick what comes back: what was said by default, each turn's reply, and tool traffic with its bodies", async () => {
+    const { orchestrator, child, body } = await chatWithHistory()
+
+    expect(orchestrator.readChat({ chatId: child }).entries.map((entry) => entry.kind)).toEqual([
+      "user_prompt", "assistant_text", "assistant_text", "user_prompt", "assistant_text", "assistant_text",
+    ])
+    const replies = orchestrator.readChat({ chatId: child, kinds: ["reply"] }).entries
+    expect(replies.map((entry) => [entry.kind, entry.text, entry.final])).toEqual([
+      ["assistant_text", "Done: parser.ts is written.", true],
+      ["assistant_text", "All tests pass.", true],
+    ])
+    // Tool bodies come from the payload sidecar, whole.
+    const tools = orchestrator.readChat({ chatId: child, kinds: ["tool_call", "tool_result"] }).entries
+    expect(tools).toHaveLength(2)
+    expect(tools[0]).toMatchObject({ kind: "tool_call", tool: "Write", toolId: "w1" })
+    expect(tools[0]!.text).toContain(JSON.stringify(body))
+    expect(tools[1]).toMatchObject({ kind: "tool_result", toolId: "w1", text: "Wrote 1000 lines to parser.ts" })
+    // Prompts alone, the user's and agents' both.
+    expect(orchestrator.readChat({ chatId: child, kinds: ["user_prompt"] }).entries.map((entry) => entry.text)).toEqual(["write the file", "now test it"])
+  })
+
+  test("position: the latest page, after, before, the last turn, and pages that link to each other", async () => {
+    const { orchestrator, child } = await chatWithHistory()
+    const all = orchestrator.readChat({ chatId: child }).entries
+    expect(all).toHaveLength(6)
+
+    // With no position, the latest entries, with the way back to the earlier ones.
+    const latest = orchestrator.readChat({ chatId: child, limit: 2 })
+    expect(latest.entries.map((entry) => entry.text)).toEqual(["Running the tests.", "All tests pass."])
+    expect(latest.earlier).toEqual({ before: latest.entries[0]!.index })
+    expect(latest).not.toHaveProperty("next")
+    const back = orchestrator.readChat({ chatId: child, limit: 2, ...latest.earlier })
+    expect(back.entries.map((entry) => entry.text)).toEqual(["Done: parser.ts is written.", "now test it"])
+
+    // Forward from the start, a page at a time.
+    const first = orchestrator.readChat({ chatId: child, after: -1, limit: 4 })
+    expect(first.entries.map((entry) => entry.text)).toEqual(all.slice(0, 4).map((entry) => entry.text))
+    expect(first.next).toEqual({ after: all[3]!.index })
+    const second = orchestrator.readChat({ chatId: child, limit: 4, ...first.next })
+    expect(second.entries.map((entry) => entry.text)).toEqual(all.slice(4).map((entry) => entry.text))
+    expect(second).not.toHaveProperty("next")
+
+    // The last turn, and the filters carried on the links.
+    expect(orchestrator.readChat({ chatId: child, lastTurns: 1 }).entries.map((entry) => entry.text))
+      .toEqual(["now test it", "Running the tests.", "All tests pass."])
+    const lastReply = orchestrator.readChat({ chatId: child, lastTurns: 1, kinds: ["reply"] })
+    expect(lastReply.entries.map((entry) => entry.text)).toEqual(["All tests pass."])
+    expect(orchestrator.readChat({ chatId: child, kinds: ["reply"], limit: 1 }).earlier)
+      .toEqual({ before: lastReply.entries[0]!.index, kinds: ["reply"] })
+  })
+
+  test("a page stops before an entry that would not fit, and a cut entry is finished with next", async () => {
+    const { orchestrator, codex, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "two long answers" })
+    const one = "a".repeat(30_000)
+    const two = "b".repeat(70_000)
+    codex.emit(child.chatId, timestamped({ kind: "assistant_text", text: one }))
+    codex.finish(child.chatId, two)
+    await until(() => orchestrator.readChat({ chatId: child.chatId, kinds: ["reply"] }).chat.status === "completed")
+
+    // The first fits; the second does not, so it starts the next page whole.
+    const first = orchestrator.readChat({ chatId: child.chatId, after: -1, kinds: ["assistant_text"] })
+    expect(first.entries.map((entry) => entry.text)).toEqual([one])
+    expect(first.next).toMatchObject({ after: first.entries[0]!.index })
+    // Alone on its page and longer than a page, it is cut and marked.
+    const second = orchestrator.readChat({ chatId: child.chatId, kinds: ["assistant_text"], ...first.next })
+    expect(second.entries).toHaveLength(1)
+    expect(second.entries[0]).toMatchObject({ text: "b".repeat(50_000), truncated: true, textOffset: 0, totalChars: 70_000, final: true })
+    expect(second.next).toEqual({ after: first.entries[0]!.index, textOffset: 50_000, kinds: ["assistant_text"] })
+    const third = orchestrator.readChat({ chatId: child.chatId, ...second.next })
+    expect(third.entries).toHaveLength(1)
+    expect(third.entries[0]).toMatchObject({ text: "b".repeat(20_000), truncated: true, textOffset: 50_000, totalChars: 70_000 })
+    expect(third).not.toHaveProperty("next")
+
+    // Read back from the end, the long entry is cut from its start, with the way on.
+    const latest = orchestrator.readChat({ chatId: child.chatId, kinds: ["reply"] })
+    expect(latest.entries[0]).toMatchObject({ text: "b".repeat(50_000), truncated: true, totalChars: 70_000 })
+    expect(latest.next).toMatchObject({ textOffset: 50_000 })
+  })
+})
+
 describe("schedules", () => {
   test("a one-shot sends its message to the chat when it comes due", async () => {
     const { orchestrator, codex, store, userChat, setClock, prompts } = await setup()
     const root = await userChat()
     setClock(1_000_000)
-    const schedule = await orchestrator.setSchedule(root, { message: "check the deploy", inMinutes: 10 })
+    const schedule = await orchestrator.setSchedule(root, { message: "check the deploy", newChat: false, inMinutes: 10 })
     expect(schedule).toMatchObject({ target: { kind: "chat", chatId: root }, enabled: true, runCount: 0 })
 
     await orchestrator.runDueSchedules()
@@ -861,7 +1067,7 @@ describe("schedules", () => {
     const { orchestrator, store, userChat, setClock } = await setup()
     const root = await userChat()
     setClock(0)
-    const schedule = await orchestrator.setSchedule(root, { message: "status?", everyMinutes: 5 })
+    const schedule = await orchestrator.setSchedule(root, { message: "status?", newChat: false, everyMinutes: 5 })
     setClock(5 * 60_000)
     await orchestrator.runDueSchedules()
     setClock(10 * 60_000)
@@ -874,7 +1080,7 @@ describe("schedules", () => {
     const { orchestrator, codex, store, project, userChat, setClock } = await setup()
     const root = await userChat()
     setClock(0)
-    const schedule = await orchestrator.setSchedule(root, { name: "Nightly triage", message: "triage new issues", newChat: true, everyMinutes: 60 })
+    const schedule = await orchestrator.setSchedule(root, { name: "Nightly triage", message: "triage new issues", newChat: true, delegator: false, everyMinutes: 60 })
     setClock(60 * 60_000)
     await orchestrator.runDueSchedules()
 
@@ -888,11 +1094,210 @@ describe("schedules", () => {
     expect(store.getSchedule(schedule.scheduleId)).toMatchObject({ runCount: 1, lastRunChatId: created })
   })
 
+  test("a schedule's run in a sub-chat reports to its parent, which it wakes but does not keep waiting", async () => {
+    const { orchestrator, codex, store, agent, userChat, setClock } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "set up the sweep", title: "Sweep" })
+    codex.finish(child.chatId, "Ready.")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the first report's turn")
+    codex.finish(root, "Noted.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed", "the parent to come to rest")
+
+    setClock(0)
+    const schedule = await orchestrator.setSchedule(root, { chatId: child.chatId, message: "sweep now", everyMinutes: 5, name: "Five-minute sweep" })
+    setClock(5 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the scheduled turn")
+    expect(store.getChat(child.chatId)).toMatchObject({ reportOwed: true, reportScheduleId: schedule.scheduleId })
+    expect(codex.turn(child.chatId).content).toContain(`Your final reply is sent to the Kanna chat "do the thing" (chat id ${root})`)
+    // The run is the sub-chat's own errand, so the parent is not waiting on it.
+    expect(orchestrator.readChat({ chatId: root }).chat.status).toBe("completed")
+    expect(agent.getChatStatuses().has(root)).toBe(false)
+    // Owed across a restart, still as a scheduled run's.
+    const reopened = new EventStore(store.dataDir)
+    await reopened.initialize()
+    expect(reopened.getChat(child.chatId)).toMatchObject({ reportOwed: true, reportScheduleId: schedule.scheduleId })
+
+    codex.finish(child.chatId, "Swept: nothing new.")
+    await until(() => codex.turnsFor(root).length === 3, "the scheduled run's report to wake the parent")
+    const report = codex.turn(root).content
+    expect(report).toContain("Sub-chat completed: [Sweep]")
+    expect(report).toContain('The schedule "Five-minute sweep"')
+    expect(report).toContain("Swept: nothing new.")
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportOwed")
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportScheduleId")
+  })
+
+  test("the parent's own message during a scheduled run makes the report one it waits on", async () => {
+    const { orchestrator, codex, store, userChat, setClock } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "set up the sweep" })
+    codex.finish(child.chatId, "Ready.")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the first report's turn")
+    codex.finish(root, "Noted.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed", "the parent to come to rest")
+
+    setClock(0)
+    const schedule = await orchestrator.setSchedule(root, { chatId: child.chatId, message: "sweep now", everyMinutes: 5 })
+    setClock(5 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the scheduled turn")
+    expect(store.getChat(child.chatId)?.reportScheduleId).toBe(schedule.scheduleId)
+    await orchestrator.sendMessage(root, { chatId: child.chatId, message: "also check the logs" })
+    expect(store.getChat(child.chatId)).toMatchObject({ reportOwed: true })
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportScheduleId")
+  })
+
+  test("a frequent schedule's run is left out while the parent has a report from that chat unread", async () => {
+    const { orchestrator, codex, store, userChat, setClock } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "set up the sweep" })
+    codex.finish(child.chatId, "Ready.")
+    codex.finish(root, "Handed off.")
+    // The parent is busy in the turn that report started, and stays busy.
+    await until(() => codex.turnsFor(root).length === 2, "the first report's turn")
+
+    setClock(0)
+    await orchestrator.setSchedule(root, { chatId: child.chatId, message: "sweep now", everyMinutes: 5 })
+    setClock(5 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the first run")
+    codex.finish(child.chatId, "Run one.")
+    await until(() => store.getQueuedMessages(root).length === 1, "the first run's report to wait in the parent's queue")
+
+    setClock(10 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 3, "the second run")
+    codex.finish(child.chatId, "Run two.")
+    await until(() => !store.getChat(child.chatId)?.reportOwed, "the second run's account to close")
+    await Bun.sleep(20)
+    expect(store.getQueuedMessages(root)).toHaveLength(1)
+    const waiting = store.getQueuedMessages(root)[0]!.content
+    expect(waiting).toContain("Run one.")
+    expect(waiting).not.toContain("Run two.")
+
+    // Once the parent has read it, the next run reports again.
+    codex.finish(root, "Noted.")
+    await until(() => codex.turnsFor(root).length === 3, "the parent to read the waiting report")
+    codex.finish(root, "Noted again.")
+    setClock(15 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(child.chatId).length === 4, "the third run")
+    codex.finish(child.chatId, "Run three.")
+    await until(() => codex.turnsFor(root).length === 4, "the third run's report")
+    expect(codex.turn(root).content).toContain("Run three.")
+  })
+
+  test("a schedule's run reports nothing in a chat with no parent, or one whose parent is put away", async () => {
+    const { orchestrator, codex, store, commands, userChat, setClock } = await setup()
+    const root = await userChat()
+    const lone = await userChat("on its own")
+    const child = await orchestrator.createChat(root, { message: "set up the sweep" })
+    codex.finish(child.chatId, "Ready.")
+    codex.finish(lone, "ok")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the first report's turn")
+    codex.finish(root, "Noted.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed", "the parent to come to rest")
+
+    setClock(0)
+    await orchestrator.setSchedule(lone, { message: "sweep now", newChat: false, inMinutes: 5 })
+    await orchestrator.setSchedule(root, { chatId: child.chatId, message: "sweep now", inMinutes: 5 })
+    await commands.archive(root)
+    setClock(5 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(lone).length === 2 && codex.turnsFor(child.chatId).length === 2, "both runs")
+    expect(store.getChat(lone)).not.toHaveProperty("reportOwed")
+    expect(store.getChat(child.chatId)).not.toHaveProperty("reportOwed")
+    codex.finish(lone, "Swept.")
+    codex.finish(child.chatId, "Swept too.")
+    await Bun.sleep(30)
+    expect(codex.turnsFor(root)).toHaveLength(2)
+    expect(store.getQueuedMessages(root)).toHaveLength(0)
+  })
+
+  test("a sub-chat's chat-per-run schedule makes listed sub-chats of its own, which report to it", async () => {
+    const { orchestrator, codex, store, userChat, setClock } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "run the nightly triage", title: "Triage lead" })
+    setClock(0)
+    const schedule = await orchestrator.setSchedule(child.chatId, { name: "Nightly triage", message: "triage new issues", newChat: true, delegator: false, everyMinutes: 60 })
+    // A top-level chat's runs are the user's own chats, as before.
+    const topLevel = await orchestrator.setSchedule(root, { name: "Top-level sweep", message: "sweep", newChat: true, delegator: false, everyMinutes: 60 })
+    codex.finish(child.chatId, "Scheduled.")
+    codex.finish(root, "Handed off.")
+    await until(() => codex.turnsFor(root).length === 2, "the child's report")
+    codex.finish(root, "Noted.")
+
+    setClock(60 * 60_000)
+    await orchestrator.runDueSchedules()
+    const run = store.getSchedule(schedule.scheduleId)!.lastRunChatId!
+    const own = store.getSchedule(topLevel.scheduleId)!.lastRunChatId!
+    expect(store.getChat(run)).toMatchObject({ parentChatId: child.chatId, createdByChatId: child.chatId, reportOwed: true, reportScheduleId: schedule.scheduleId })
+    expect(store.getChat(run)).not.toHaveProperty("hidden")
+    expect(store.getChat(own)).not.toHaveProperty("parentChatId")
+    expect(store.getChat(own)).not.toHaveProperty("reportOwed")
+    // The sub-chat that set it is not kept waiting on the run.
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed", "the sub-chat to be at rest")
+
+    codex.finish(run, "Three new issues, all labelled.")
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the run's report to wake the sub-chat")
+    expect(codex.turn(child.chatId).content).toContain("Three new issues, all labelled.")
+    expect(codex.turn(child.chatId).content).toContain('The schedule "Nightly triage"')
+  })
+
+  test("a new schedule must say where its runs go, and a change keeps or switches that", async () => {
+    const { orchestrator, store, userChat, setClock } = await setup()
+    const root = await userChat()
+    const other = await userChat()
+    setClock(0)
+    await expect(orchestrator.setSchedule(root, { message: "sweep", everyMinutes: 60 }))
+      .rejects.toThrow("set_schedule needs newChat to create a schedule: false sends every run to one existing chat")
+    await expect(orchestrator.setSchedule(root, { message: "sweep", newChat: true, delegator: false, chatId: other, everyMinutes: 60 }))
+      .rejects.toThrow("chatId is for newChat: false")
+    // A chatId is a choice too, as callers made it before newChat was required.
+    const named = await orchestrator.setSchedule(root, { message: "sweep", chatId: other, everyMinutes: 60 })
+    expect(store.getSchedule(named.scheduleId)?.target).toEqual({ kind: "chat", chatId: other })
+
+    const fresh = await orchestrator.setSchedule(root, { message: "sweep", newChat: true, delegator: false, everyMinutes: 60 })
+    // A change that does not say keeps the choice.
+    await orchestrator.setSchedule(root, { scheduleId: fresh.scheduleId, name: "Sweep" })
+    expect(store.getSchedule(fresh.scheduleId)?.target).toMatchObject({ kind: "new_chat" })
+    // false moves it to one chat: chatId, or the chat that changes it.
+    await orchestrator.setSchedule(root, { scheduleId: fresh.scheduleId, newChat: false })
+    expect(store.getSchedule(fresh.scheduleId)?.target).toEqual({ kind: "chat", chatId: root })
+  })
+
+  test("a newChat schedule needs delegator, keeps it through changes, and makes its chats that", async () => {
+    const { orchestrator, store, userChat, setClock } = await setup({ delegatorMode: true })
+    const root = await userChat()
+    setClock(0)
+    await expect(orchestrator.setSchedule(root, { message: "sweep", newChat: true, everyMinutes: 60 }))
+      .rejects.toThrow("set_schedule with newChat: true needs delegator: false for a chat that does the work itself, true for one that coordinates")
+    const worker = await orchestrator.setSchedule(root, { name: "Sweep", message: "sweep", newChat: true, delegator: false, everyMinutes: 60 })
+    expect(store.getSchedule(worker.scheduleId)?.target).toMatchObject({ kind: "new_chat", delegator: false })
+    // A change that does not say keeps the answer.
+    await orchestrator.setSchedule(root, { scheduleId: worker.scheduleId, newChat: true, message: "sweep again" })
+    expect(store.getSchedule(worker.scheduleId)?.target).toMatchObject({ kind: "new_chat", delegator: false })
+    const lead = await orchestrator.setSchedule(root, { name: "Lead", message: "plan the week", newChat: true, delegator: true, everyMinutes: 60 })
+    await expect(orchestrator.setSchedule(root, { message: "x", newChat: true, delegator: true, provider: "grok", everyMinutes: 60 })).rejects.toThrow("cannot be a delegator")
+
+    // With the mode on, the worker schedule's chats are still workers.
+    setClock(60 * 60_000)
+    await orchestrator.runDueSchedules()
+    const workerChat = store.getSchedule(worker.scheduleId)!.lastRunChatId!
+    const leadChat = store.getSchedule(lead.scheduleId)!.lastRunChatId!
+    expect(store.getChat(workerChat)).not.toHaveProperty("delegator")
+    expect(store.getChat(leadChat)).toMatchObject({ delegator: true })
+  })
+
   test("a schedule can be changed, paused and deleted", async () => {
     const { orchestrator, store, userChat, setClock } = await setup()
     const root = await userChat()
     setClock(0)
-    const schedule = await orchestrator.setSchedule(root, { message: "ping", everyMinutes: 5 })
+    const schedule = await orchestrator.setSchedule(root, { message: "ping", newChat: false, everyMinutes: 5 })
     const paused = await orchestrator.setSchedule(root, { scheduleId: schedule.scheduleId, enabled: false })
     expect(paused).toMatchObject({ enabled: false, message: "ping" })
     setClock(60 * 60_000)
@@ -923,7 +1328,7 @@ describe("schedules", () => {
     const { orchestrator, store, agent, userChat, setClock } = await setup()
     const root = await userChat()
     setClock(0)
-    const schedule = await orchestrator.setSchedule(root, { message: "status?", everyMinutes: 5 })
+    const schedule = await orchestrator.setSchedule(root, { message: "status?", newChat: false, everyMinutes: 5 })
     setClock(5 * 60_000)
     await orchestrator.runDueSchedules()
     setClock(10 * 60_000)
@@ -948,7 +1353,7 @@ describe("schedules", () => {
     const { orchestrator, store, userChat } = await setup()
     const root = await userChat()
     const child = await orchestrator.createChat(root, { message: "work" })
-    const schedule = await orchestrator.setSchedule(root, { message: "ping", dailyAt: "09:00", weekdays: [1, 3] })
+    const schedule = await orchestrator.setSchedule(root, { message: "ping", newChat: false, dailyAt: "09:00", weekdays: [1, 3] })
 
     for (const compacted of [false, true]) {
       if (compacted) await store.compact()
@@ -1059,7 +1464,11 @@ describe("reporting when a turn ends", () => {
     await until(() => !store.getChat(child.chatId)?.reportOwed, "the account to close")
     await until(() => store.getQueuedMessages(root)[0]?.content.includes("Sub-chat completed:") === true, "the closing report")
     expect(store.getQueuedMessages(root)).toHaveLength(1)
-    expect(store.getQueuedMessages(root)[0]!.content).not.toContain("Not its last word")
+    // Added to the interim report, and the reply that one carried is not sent twice.
+    const closing = store.getQueuedMessages(root)[0]!.content
+    expect(closing).toContain("Not its last word")
+    expect(closing).toContain("the reply already reported here is its result")
+    expect(closing.split("The tests are running in the background.")).toHaveLength(2)
     codex.finish(root, "ok")
     await until(() => codex.turnsFor(root).length === 2)
     codex.finish(root, "noted")
@@ -1153,24 +1562,26 @@ describe("reporting when a turn ends", () => {
     expect(store.getQueuedMessages(root)).toHaveLength(0)
   })
 
-  test("a wait that returns a sub-chat with a shell running still leaves the turn that shell wakes to be reported", async () => {
+  test("a report that leaves a sub-chat's shell running still leaves the turn that shell wakes to be reported", async () => {
     const { orchestrator, codex, store, agent, userChat } = await setup({ closeOutGraceMs: 300 })
     const root = await userChat()
     const child = await orchestrator.createChat(root, { message: "run the tests" })
     agent.applySubagentActivity(child.chatId, { kind: "started", id: "sh1", type: "shell", label: "bun test" })
-    const waiting = orchestrator.waitForChats(root, { chatIds: [child.chatId], timeoutMs: 5_000 })
     codex.finish(child.chatId, "The tests are running in the background.")
-    expect(await waiting).toMatchObject({ timedOut: false, chats: [{ status: "completed", finalMessage: "The tests are running in the background." }] })
+    await until(() => store.getQueuedMessages(root).length === 1, "the report")
+    expect(store.getQueuedMessages(root)[0]!.content).toContain("The tests are running in the background.")
     expect(store.getChat(child.chatId)).not.toHaveProperty("reportOwed")
-    await Bun.sleep(30)
-    expect(store.getQueuedMessages(root)).toHaveLength(0)
+    codex.finish(root, "Noted.")
+    await until(() => codex.turnsFor(root).length === 2, "the report's turn")
+    codex.finish(root, "Waiting for the tests.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed", "the parent to come to rest")
 
     agent.applySubagentActivity(child.chatId, { kind: "stopped", id: "sh1", failed: false })
     await agent.send({ type: "chat.send", chatId: child.chatId, provider: "codex", content: "(the provider answering its finished shell)" })
     await until(() => codex.turnsFor(child.chatId).length === 2, "the woken turn")
     codex.finish(child.chatId, "All 412 tests pass.")
-    await until(() => store.getQueuedMessages(root).length === 1, "the report of the woken turn")
-    expect(store.getQueuedMessages(root)[0]!.content).toContain("All 412 tests pass.")
+    await until(() => codex.turnsFor(root).length === 3, "the report of the woken turn")
+    expect(codex.turn(root).content).toContain("All 412 tests pass.")
   })
 
   test("stopping a chat means a sub-chat's shell no longer brings a report back", async () => {
@@ -1279,10 +1690,10 @@ describe("reporting when a turn ends", () => {
     const other = await userChat("something else")
     const child = await orchestrator.createChat(root, { message: "watch the deploy" })
     setClock(1_000_000)
-    const schedule = await orchestrator.setSchedule(child.chatId, { message: "check the deploy", inMinutes: 10, name: "Deploy check" })
+    const schedule = await orchestrator.setSchedule(child.chatId, { message: "check the deploy", newChat: false, inMinutes: 10, name: "Deploy check" })
     expect(store.getSchedule(schedule.scheduleId)).toMatchObject({ reportsToParent: true })
     // Not for a chat nobody is waiting to hear from, nor for a message to another chat.
-    expect(store.getSchedule((await orchestrator.setSchedule(other, { message: "ping", inMinutes: 10 })).scheduleId)).not.toHaveProperty("reportsToParent")
+    expect(store.getSchedule((await orchestrator.setSchedule(other, { message: "ping", newChat: false, inMinutes: 10 })).scheduleId)).not.toHaveProperty("reportsToParent")
     expect(store.getSchedule((await orchestrator.setSchedule(child.chatId, { chatId: other, message: "ping", inMinutes: 10 })).scheduleId)).not.toHaveProperty("reportsToParent")
 
     codex.finish(child.chatId, "I will look again in ten minutes.")
@@ -1335,12 +1746,11 @@ describe("reporting when a turn ends", () => {
     // with it, and the parent hears it is no longer waiting on anything.
     await agent.cancel(second.chatId)
     await until(() => !store.getChat(second.chatId)?.reportOwed, "the stopped chat's account to close")
-    await until(() => {
-      const report = store.getQueuedMessages(root)[0]
-      return report !== undefined && !report.content.includes("Not its last word")
-    }, "the closing report")
+    await until(() => store.getQueuedMessages(root)[0]?.content.includes("Sub-chat completed: [coordinate too]") === true, "the closing report")
     expect(store.getQueuedMessages(root)).toHaveLength(1)
     expect(store.getQueuedMessages(root)[0]).toMatchObject({ source: { chatIds: [first.chatId, second.chatId] } })
+    // Each turn's reply once, in the order they came.
+    expect(stripSystemMessages(store.getQueuedMessages(root)[0]!.content)).toBe("Handed off.\n\n---\n\nHanded off as well.\n\n---\n\nrate limited")
   })
 
   test("what the parent has heard, and a schedule that reports back, survive a restart", async () => {
@@ -1348,7 +1758,7 @@ describe("reporting when a turn ends", () => {
     const root = await userChat()
     const child = await orchestrator.createChat(root, { message: "coordinate" })
     await orchestrator.createChat(child.chatId, { message: "legwork" })
-    const schedule = await orchestrator.setSchedule(child.chatId, { message: "check", everyMinutes: 30 })
+    const schedule = await orchestrator.setSchedule(child.chatId, { message: "check", newChat: false, everyMinutes: 30 })
     codex.finish(child.chatId, "Handed off.")
     await until(() => store.getQueuedMessages(root).length === 1, "the interim report")
     const through = store.getChat(child.chatId)!.lastTurnEndedAt
@@ -1379,60 +1789,6 @@ describe("reporting when a turn ends", () => {
     expect(codex.turnsFor(root)).toHaveLength(2)
   })
 
-  test("wait_for_chats returns when the turn ends, once, and holds for the next turn after that", async () => {
-    const { orchestrator, codex, store, userChat } = await setup()
-    const root = await userChat()
-    const child = await orchestrator.createChat(root, { message: "coordinate" })
-    const grandchild = await orchestrator.createChat(child.chatId, { message: "legwork" })
-
-    const first = orchestrator.waitForChats(root, { chatIds: [child.chatId], timeoutMs: 5_000 })
-    codex.finish(child.chatId, "Handed off.")
-    expect(await first).toMatchObject({ timedOut: false, chats: [{ chatId: child.chatId, status: "waiting_on_subchats", finalMessage: "Handed off." }] })
-    // The wait handed that reply over, so it does not also come as a report.
-    await Bun.sleep(30)
-    expect(store.getQueuedMessages(root)).toHaveLength(0)
-    expect(store.getChat(child.chatId)).toMatchObject({ reportOwed: true, reportedThrough: store.getChat(child.chatId)!.lastTurnEndedAt })
-
-    // Asked again with nothing new, it holds, and a loop of waits cannot spin.
-    let returned = false
-    const second = orchestrator.waitForChats(root, { chatIds: [child.chatId], timeoutMs: 5_000 }).then((result) => {
-      returned = true
-      return result
-    })
-    await Bun.sleep(40)
-    expect(returned).toBe(false)
-
-    codex.finish(grandchild.chatId, "legwork done")
-    await until(() => codex.turnsFor(child.chatId).length === 2, "the middle chat to wake")
-    expect(returned).toBe(false)
-    codex.finish(child.chatId, "All of it is done.")
-    expect(await second).toMatchObject({ timedOut: false, chats: [{ status: "completed", finalMessage: "All of it is done." }] })
-    await Bun.sleep(30)
-    expect(store.getQueuedMessages(root)).toHaveLength(0)
-    expect(store.getChat(child.chatId)).not.toHaveProperty("reportOwed")
-  })
-
-  test("a wait takes an interim report that was already queued, and one on a chat that is not the caller's returns at its turn end too", async () => {
-    const { orchestrator, codex, store, userChat } = await setup()
-    const root = await userChat()
-    const stranger = await userChat("something else")
-    const child = await orchestrator.createChat(root, { message: "coordinate" })
-    await orchestrator.createChat(child.chatId, { message: "legwork" })
-
-    const watching = orchestrator.waitForChats(stranger, { chatIds: [child.chatId], timeoutMs: 5_000 })
-    codex.finish(child.chatId, "Handed off.")
-    expect(await watching).toMatchObject({ chats: [{ status: "waiting_on_subchats", finalMessage: "Handed off." }] })
-    // Nothing of the parent's was taken by a chat that is not the parent.
-    await until(() => store.getQueuedMessages(root).length === 1, "the interim report")
-
-    expect(await orchestrator.waitForChats(root, { chatIds: [child.chatId], timeoutMs: 5_000 })).toMatchObject({
-      timedOut: false,
-      chats: [{ status: "waiting_on_subchats", finalMessage: "Handed off." }],
-    })
-    expect(store.getQueuedMessages(root)).toHaveLength(0)
-    expect(store.getChat(child.chatId)?.reportOwed).toBe(true)
-  })
-
   test("an adopted chat that hands work off holds its adopter until its last report", async () => {
     const { orchestrator, codex, store, agent, userChat } = await setup()
     const root = await userChat()
@@ -1460,6 +1816,123 @@ describe("reporting when a turn ends", () => {
   })
 })
 
+describe("messages between agents", () => {
+  const NOBODY = "nobody is at the other end to answer a prompt"
+
+  test("a message an agent sends tells the chat not to ask the user, by its own provider's tools", async () => {
+    const { orchestrator, codex, agent, userChat, prompts } = await setup()
+    const root = await userChat()
+    const other = await userChat("something else")
+
+    // The first message of a chat it starts.
+    const child = await orchestrator.createChat(root, { message: "audit the parser" })
+    expect(codex.turn(child.chatId).content).toContain(NOBODY)
+    expect(codex.turn(child.chatId).content).toContain("Do not call request_user_input.")
+    expect(codex.turn(child.chatId).content).not.toContain("AskUserQuestion")
+    expect(codex.turn(child.chatId).skipPlanApproval).toBe(true)
+    // In one notice with who sent it, after where the reply goes.
+    expect(codex.turn(child.chatId).content).toContain("your final reply is sent back to it when you finish. While you work on this message")
+    // Wire-only: what is stored, and so shown anywhere, is the message.
+    expect(prompts(child.chatId)[0]).toMatchObject({ content: "audit the parser" })
+
+    // A message to a chat it did not start, queued behind the user's turn.
+    await orchestrator.sendMessage(root, { chatId: other, message: "rebase onto main" })
+    expect(codex.turn(other).content).not.toContain(NOBODY)
+    codex.finish(other, "done")
+    await until(() => codex.turnsFor(other).length === 2, "the queued message to start")
+    expect(codex.turn(other).content).toContain(NOBODY)
+
+    // And one that steers a running turn.
+    await orchestrator.sendMessage(root, { chatId: other, message: "stop, wrong branch", delivery: "steer" })
+    await until(() => codex.turnsFor(other).length === 3, "the steered turn")
+    expect(codex.turn(other).content).toContain("stop, wrong branch")
+    expect(codex.turn(other).content).toContain(NOBODY)
+
+    // The user typing into the same chats is a person again.
+    codex.finish(other, "ok")
+    await until(() => orchestrator.readChat({ chatId: other }).chat.status === "completed")
+    await agent.send({ type: "chat.send", chatId: other, provider: "codex", content: "one more thing" })
+    await until(() => codex.turnsFor(other).length === 4, "the user's turn")
+    expect(codex.turn(other).content).not.toContain(NOBODY)
+    expect(codex.turn(other).skipPlanApproval).toBe(false)
+    await agent.enqueue({ type: "message.enqueue", chatId: child.chatId, content: "use the new grammar", steer: true })
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the user's steer")
+    expect(codex.turn(child.chatId).content).not.toContain(NOBODY)
+  })
+
+  test("a report going up to the parent does not carry it: the user is at that end", async () => {
+    const { orchestrator, codex, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "audit the parser" })
+    codex.finish(root, "Handed off.")
+    codex.finish(child.chatId, "Found two bugs.")
+    await until(() => codex.turnsFor(root).length === 2, "the report's turn")
+    expect(codex.turn(root).content).toContain("Found two bugs.")
+    expect(codex.turn(root).content).not.toContain(NOBODY)
+    expect(codex.turn(root).skipPlanApproval).toBe(false)
+  })
+
+  test("a chat started read-only is told to plan and return the plan", async () => {
+    const { orchestrator, codex, userChat } = await setup()
+    const root = await userChat("plan the migration", { planMode: true })
+    const child = await orchestrator.createChat(root, { message: "investigate" })
+    expect(codex.turn(child.chatId).planMode).toBe(true)
+    expect(codex.turn(child.chatId).content).toContain("This turn is in plan mode: plan without editing, and give the plan as your final reply")
+  })
+
+  test("a delegator's messages carry it too", async () => {
+    const { orchestrator, codex, store, project, agent, userChat } = await setup()
+    const root = (await store.createChat(project.id, undefined, { delegator: true })).id
+    await agent.send({ type: "chat.send", chatId: root, provider: "codex", content: "ship the release" })
+    await until(() => codex.turnsFor(root).length === 1)
+    const other = await userChat("something else")
+    codex.finish(other, "done")
+    await until(() => orchestrator.readChat({ chatId: other }).chat.status === "completed")
+    await orchestrator.sendMessage(root, { chatId: other, message: "rebase" })
+    await until(() => codex.turnsFor(other).length === 2)
+    expect(codex.turn(other).content).toContain("It adopted this chat, and your final reply is sent back to it when you finish. While you work on this message")
+  })
+
+  test("a schedule carries it when an agent wrote it for another chat or a sub-chat set it for its parent's work, and not otherwise", async () => {
+    const { orchestrator, codex, userChat, setClock } = await setup()
+    const root = await userChat()
+    const other = await userChat("something else")
+    const child = await orchestrator.createChat(root, { message: "watch the deploy" })
+    setClock(1_000_000)
+    await orchestrator.setSchedule(root, { message: "mine", newChat: false, inMinutes: 10 })
+    await orchestrator.setSchedule(root, { chatId: other, message: "for another chat", inMinutes: 10 })
+    await orchestrator.setSchedule(child.chatId, { message: "for the parent's work", newChat: false, inMinutes: 10 })
+    for (const chatId of [root, other, child.chatId]) codex.finish(chatId, "done")
+    await until(() => codex.turnsFor(root).length === 2, "the sub-chat's report")
+    codex.finish(root, "noted")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed")
+
+    setClock(1_000_000 + 10 * 60_000)
+    await orchestrator.runDueSchedules()
+    await until(() => codex.turnsFor(root).length === 3 && codex.turnsFor(other).length === 2 && codex.turnsFor(child.chatId).length === 2, "the scheduled turns")
+    // Its own timer, in a chat the user reads.
+    expect(codex.turn(root).content).toContain("sent by the schedule")
+    expect(codex.turn(root).content).not.toContain(NOBODY)
+    expect(codex.turn(other).content).toContain(NOBODY)
+    expect(codex.turn(child.chatId).content).toContain(NOBODY)
+  })
+
+  test("the notice names Claude's tools to a Claude chat, and none to a provider that has none", async () => {
+    const { orchestrator, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "audit the parser" })
+    const source = { kind: "agent" as const, chatId: root }
+    const notice = (provider: "claude" | "cursor") => orchestrator.buildTurnNotices(child.chatId, source, { provider, planMode: false, autoPlan: false })[0]!
+    expect(notice("claude")).toContain("Do not call AskUserQuestion or ExitPlanMode.")
+    expect(notice("claude")).toStartWith("<system-message>This message was sent by the agent in Kanna chat")
+    expect(notice("claude")).toEndWith("</system-message>")
+    expect(notice("cursor")).toContain(NOBODY)
+    expect(notice("cursor")).not.toContain("Do not call")
+    // With nothing known of the turn, the notice is as it was.
+    expect(orchestrator.buildTurnNotices(child.chatId, source)[0]).not.toContain(NOBODY)
+  })
+})
+
 describe("delegators", () => {
   /** A delegator the user made, with a turn open in it. */
   async function delegatorChat(context: Awaited<ReturnType<typeof setup>>, content = "ship the release") {
@@ -1470,39 +1943,63 @@ describe("delegators", () => {
     return chat.id
   }
 
-  test("the flag is set at creation, empty or by the first send, and reaches the sidebar and the chat's snapshot", async () => {
-    const { store, project, agent, codex } = await setup()
-    const commands = createChatCommands({ store, agent, analytics: NoopAnalyticsReporter })
+  test("Delegator mode makes the user's new chats delegators, and the flag reaches the sidebar and the chat's snapshot", async () => {
+    const { store, project, agent, codex, commands, setDelegatorMode } = await setup({ delegatorMode: true })
     const snapshotOf = (chatId: string) => deriveChatSnapshot(store.state, agent.getChatStatuses(), new Set(), chatId, () => ({ messages: [], startIndex: 0, readAnchor: null }))
     const rowOf = (chatId: string) => deriveSidebarData(store.state, agent.getChatStatuses()).projectGroups[0]!.chats.find((chat) => chat.chatId === chatId)
 
-    // Made empty, to be sent to later.
-    const made = await commands.create(project.id, undefined, { delegator: true })
+    // Made empty, as the web client does, or by the send that starts it, as iOS does.
+    const made = await commands.create(project.id)
     expect(made.changed).toEqual({ sidebar: true, localProjects: true, chatIds: [made.result.chatId] })
-    expect(store.getChat(made.result.chatId)).toMatchObject({ delegator: true, hasMessages: false })
-    expect(rowOf(made.result.chatId)).toMatchObject({ delegator: true })
-    expect(snapshotOf(made.result.chatId)?.runtime).toMatchObject({ delegator: true })
+    const sent = await commands.send({ type: "chat.send", projectId: project.id, provider: "codex", content: "ship the release" })
+    await until(() => codex.turnsFor(sent.result.chatId).length === 1)
+    for (const chatId of [made.result.chatId, sent.result.chatId]) {
+      expect(store.getChat(chatId)).toMatchObject({ delegator: true })
+      expect(rowOf(chatId)).toMatchObject({ delegator: true })
+      expect(snapshotOf(chatId)?.runtime).toMatchObject({ delegator: true })
+    }
+    expect(codex.turn(sent.result.chatId).delegator).toBe(true)
 
-    // Made by the send that starts it.
-    const sent = await agent.send({ type: "chat.send", projectId: project.id, provider: "codex", content: "ship the release", delegator: true })
-    await until(() => codex.turnsFor(sent.chatId).length === 1)
-    expect(store.getChat(sent.chatId)).toMatchObject({ delegator: true })
-
-    // Every other chat has no such field, on the record or on the wire.
+    // With the mode off, a new chat is an ordinary one, with no such field on the record or on the wire.
+    setDelegatorMode(false)
     const plain = (await commands.create(project.id)).result.chatId
-    const plainSent = await agent.send({ type: "chat.send", projectId: project.id, provider: "codex", content: "hi" })
-    // A send to a chat that exists does not change what it is.
-    await agent.send({ type: "chat.send", chatId: plain, provider: "codex", content: "hi", delegator: true })
-    for (const chatId of [plain, plainSent.chatId]) {
+    const plainSent = await commands.send({ type: "chat.send", projectId: project.id, provider: "codex", content: "hi" })
+    await until(() => codex.turnsFor(plainSent.result.chatId).length === 1)
+    expect(codex.turn(plainSent.result.chatId).delegator).toBe(false)
+    for (const chatId of [plain, plainSent.result.chatId]) {
       expect(store.getChat(chatId)).not.toHaveProperty("delegator")
       expect(rowOf(chatId)).not.toHaveProperty("delegator")
       expect(snapshotOf(chatId)?.runtime).not.toHaveProperty("delegator")
     }
+
+    // The mode decides at creation only: chats made before a change keep their role.
+    setDelegatorMode(true)
+    expect(store.getChat(plain)).not.toHaveProperty("delegator")
+    setDelegatorMode(false)
+    expect(store.getChat(made.result.chatId)).toMatchObject({ delegator: true })
+    // And so does a restart: nothing rewrites a role when the store is read back.
+    const reopened = new EventStore(store.dataDir)
+    await reopened.initialize()
+    expect(reopened.getChat(made.result.chatId)).toMatchObject({ delegator: true })
+    expect(reopened.getChat(plain)).not.toHaveProperty("delegator")
   })
 
-  test("the flag can be changed later, survives a restart, and keeps an empty delegator from being cleared away", async () => {
-    const { store, project, agent } = await setup()
-    const commands = createChatCommands({ store, agent, analytics: NoopAnalyticsReporter })
+  test("a chat whose first send is to a provider without the Kanna tools stays an ordinary chat", async () => {
+    const { store, project, commands } = await setup({ delegatorMode: true })
+    const made = (await commands.create(project.id)).result.chatId
+    expect(store.getChat(made)).toMatchObject({ delegator: true })
+    await commands.send({ type: "chat.send", chatId: made, provider: "grok", content: "hi" })
+    expect(store.getChat(made)).not.toHaveProperty("delegator")
+
+    const sent = await commands.send({ type: "chat.send", projectId: project.id, provider: "grok", content: "hi" })
+    expect(store.getChat(sent.result.chatId)).not.toHaveProperty("delegator")
+
+    // And one cannot be made a delegator after.
+    await expect(commands.setDelegator(made, true)).rejects.toThrow("cannot be a delegator")
+  })
+
+  test("a chat's role can be flipped later, and survives a restart", async () => {
+    const { store, project, commands } = await setup()
     const born = (await commands.create(project.id, undefined, { delegator: true })).result.chatId
     const made = (await commands.create(project.id)).result.chatId
     const unmade = (await commands.create(project.id, undefined, { delegator: true })).result.chatId
@@ -1523,12 +2020,9 @@ describe("delegators", () => {
       expect(reopened.getChat(empty)).not.toHaveProperty("delegator")
     }
 
-    // An empty chat left lying is deleted in time. An empty delegator is waiting to be used.
+    // An empty chat left lying is deleted in time, a delegator like any other.
     const pruned = await store.pruneStaleEmptyChats({ now: Date.now() + 24 * 60 * 60_000 })
-    expect(pruned).toContain(empty)
-    expect(pruned).toContain(unmade)
-    expect(pruned).not.toContain(born)
-    expect(pruned).not.toContain(made)
+    expect(pruned.sort()).toEqual([born, made, unmade, empty].sort())
   })
 
   test("a delegator's turns are started with the delegator instructions, and no other chat's are", async () => {
@@ -1551,6 +2045,38 @@ describe("delegators", () => {
     expect(codex.turn(other).delegator).toBe(true)
   })
 
+  test("a flip during a turn changes what Kanna enforces from the next turn, with what the agent is told", async () => {
+    const context = await setup()
+    const { orchestrator, store, codex, userChat, agent } = context
+    const root = await delegatorChat(context)
+    const other = await userChat("something else")
+    const target = await userChat("a chat of the user's")
+    codex.finish(target, "done")
+    await until(() => orchestrator.readChat({ chatId: target }).chat.status === "completed")
+
+    // Both turns are running when the flags flip. Each was told what it was
+    // when it started, so it is held to that until it ends.
+    await store.setChatDelegator(root, false)
+    await store.setChatDelegator(other, true)
+    await orchestrator.sendMessage(root, { chatId: target, message: "look at this" })
+    expect(store.getChat(target)).toMatchObject({ parentChatId: root, adopted: true })
+    const independent = await orchestrator.createChat(other, { message: "separate work", subchat: false })
+    expect(independent.parentChatId).toBeUndefined()
+
+    codex.finish(root, "done")
+    codex.finish(other, "done")
+    await until(() => !agent.isBusy(root) && !agent.isBusy(other))
+    await agent.send({ type: "chat.send", chatId: root, provider: "codex", content: "again" })
+    await agent.send({ type: "chat.send", chatId: other, provider: "codex", content: "again" })
+    await until(() => codex.turnsFor(root).length === 2 && codex.turnsFor(other).length === 2)
+    expect(codex.turn(root).delegator).toBe(false)
+    expect(codex.turn(other).delegator).toBe(true)
+    const child = await orchestrator.createChat(other, { message: "audit the parser", subchat: false })
+    expect(child.parentChatId).toBe(other)
+    const plain = await orchestrator.createChat(root, { message: "more separate work", subchat: false })
+    expect(plain.parentChatId).toBeUndefined()
+  })
+
   test("every chat a delegator creates is its sub-chat, whatever it passes", async () => {
     const context = await setup()
     const { orchestrator, store, codex, userChat } = context
@@ -1565,8 +2091,9 @@ describe("delegators", () => {
     codex.turn(source).events.push({ type: "session_token", sessionToken: "thread-1" })
     codex.finish(source, "done")
     await until(() => orchestrator.readChat({ chatId: source }).chat.status === "completed")
-    const fork = await orchestrator.forkChat(root, { chatId: source, subchat: false })
-    expect(fork).toMatchObject({ parentChatId: root, forkedFromChatId: source })
+    const fork = await orchestrator.forkChat(root, { chatId: source, subchat: false, title: "Parser audit, forked" })
+    expect(fork).toMatchObject({ parentChatId: root, forkedFromChatId: source, title: "Parser audit, forked" })
+    expect(store.getChat(fork.chatId)?.title).toBe("Parser audit, forked")
 
     // An ordinary chat still chooses.
     const independent = await orchestrator.createChat(source, { message: "separate work", subchat: false })
@@ -1576,6 +2103,25 @@ describe("delegators", () => {
     codex.finish(child.chatId, "Found two bugs.")
     await until(() => store.getQueuedMessages(root).length === 1, "the report")
     expect(store.getQueuedMessages(root)[0]).toMatchObject({ source: { kind: "report", chatIds: [child.chatId] } })
+  })
+
+  test("a delegator's fork is a delegator, under the same system prompt and model, so it reads the source's cache", async () => {
+    const context = await setup()
+    const { orchestrator, codex, store } = context
+    const root = await delegatorChat(context)
+    codex.turn(root).events.push({ type: "session_token", sessionToken: "thread-root" })
+    codex.finish(root, "Handed off.")
+    await until(() => orchestrator.readChat({ chatId: root }).chat.status === "completed")
+
+    const fork = await orchestrator.forkChat(root, { chatId: root, title: "Release notes", message: "draft the release notes" })
+    expect(store.getChat(fork.chatId)?.delegator).toBe(true)
+    await until(() => codex.turnsFor(fork.chatId).length === 1, "the fork's turn")
+    const [source] = codex.turnsFor(root)
+    const [forked] = codex.turnsFor(fork.chatId)
+    expect(forked!.delegator).toBe(true)
+    expect(forked!.model).toBe(source!.model)
+    const instructions = (turn: typeof source) => buildKannaSystemInstructions(buildKannaAgentId("codex", turn!.model!), { delegator: turn!.delegator })
+    expect(instructions(forked)).toBe(instructions(source))
   })
 
   test("every chat a delegator messages is adopted, with no flag", async () => {
@@ -1613,14 +2159,21 @@ describe("delegators", () => {
 
   test("a delegator cannot message a chat above it, and one delegator can take another", async () => {
     const context = await setup()
-    const { orchestrator, store, userChat } = context
+    const { orchestrator, store, userChat, codex, agent } = context
     const top = await userChat()
     const nested = await orchestrator.createChat(top, { message: "coordinate" })
+    // Made one between turns: a turn already running keeps what it was told.
+    codex.finish(nested.chatId, "done")
+    await until(() => !agent.isBusy(nested.chatId))
     await store.setChatDelegator(nested.chatId, true)
+    await agent.send({ type: "chat.send", chatId: nested.chatId, provider: "codex", content: "coordinate" })
+    await until(() => codex.turnsFor(nested.chatId).length === 2)
+    // Its first turn's report.
+    const queued = store.getQueuedMessages(top).length
     // Adopting its parent would close the chain into a loop, and it has no other way to send.
     await expect(orchestrator.sendMessage(nested.chatId, { chatId: top, message: "question" })).rejects.toThrow("This chat is a delegator")
     expect(store.getChat(top)).not.toHaveProperty("parentChatId")
-    expect(store.getQueuedMessages(top)).toHaveLength(0)
+    expect(store.getQueuedMessages(top)).toHaveLength(queued)
 
     const first = await delegatorChat(context, "run the launch")
     const second = await delegatorChat(context, "run support")
@@ -1629,26 +2182,6 @@ describe("delegators", () => {
     expect(store.getChat(second)).toMatchObject({ parentChatId: first, adopted: true, delegator: true })
     await expect(orchestrator.sendMessage(second, { chatId: first, message: "nothing" })).rejects.toThrow("would make a loop")
     expect(store.getChat(first)).not.toHaveProperty("parentChatId")
-  })
-
-  test("a delegator's turn does not also carry the graph page's block", async () => {
-    const context = await setup()
-    const { agent, codex, store, userChat, prompts } = context
-    const root = await delegatorChat(context, attachDelegationBlock("ship the release"))
-    expect(prompts(root)[0]).toMatchObject({ content: "ship the release" })
-    expect(codex.turn(root).content).not.toContain(DELEGATION_BLOCK)
-    expect(codex.turn(root).delegator).toBe(true)
-
-    // Queued behind the turn, by either command.
-    await agent.send({ type: "chat.send", chatId: root, provider: "codex", content: attachDelegationBlock("and the docs") })
-    await agent.enqueue({ type: "message.enqueue", chatId: root, content: attachDelegationBlock("and the changelog") })
-    expect(store.getQueuedMessages(root).map((message) => message.content)).toEqual(["and the docs", "and the changelog"])
-
-    // Any other chat keeps the block: it is the only thing telling it to delegate.
-    const other = await userChat(attachDelegationBlock("something else"))
-    expect(prompts(other)[0]!.kind === "user_prompt" && prompts(other)[0]!.content).toContain(DELEGATION_BLOCK)
-    expect(codex.turn(other).content).toContain(DELEGATION_BLOCK)
-    expect(codex.turn(other).delegator).toBe(false)
   })
 
   test("stopping a delegator stops the sub-chats it started and leaves the ones it adopted", async () => {
@@ -1676,6 +2209,81 @@ describe("delegators", () => {
     const listed = orchestrator.listChats({}).chats
     expect(listed.find((chat) => chat.chatId === root)).toMatchObject({ delegator: true })
     expect(listed.find((chat) => chat.chatId === other)).not.toHaveProperty("delegator")
+  })
+
+  test("with the mode on, a sub-chat is a worker unless it is asked for as a delegator, and a separate chat follows the mode", async () => {
+    const context = await setup({ delegatorMode: true })
+    const { orchestrator, store, userChat, setDelegatorMode } = context
+    const root = await delegatorChat(context)
+    const worker = await orchestrator.createChat(root, { message: "audit the parser", title: "Parser audit" })
+    expect(store.getChat(worker.chatId)).not.toHaveProperty("delegator")
+    expect(worker).not.toHaveProperty("delegator")
+    const nested = await orchestrator.createChat(root, { message: "run the release", title: "Release", delegator: true })
+    expect(store.getChat(nested.chatId)).toMatchObject({ delegator: true, parentChatId: root })
+
+    // A chat that is not a sub-chat is the user's own, made as theirs are.
+    const other = await userChat("something else")
+    const separate = await orchestrator.createChat(other, { message: "separate work", title: "Separate", subchat: false })
+    expect(store.getChat(separate.chatId)).toMatchObject({ delegator: true })
+    expect(store.getChat(separate.chatId)?.parentChatId).toBeUndefined()
+    const asWorker = await orchestrator.createChat(other, { message: "more work", title: "More", subchat: false, delegator: false })
+    expect(store.getChat(asWorker.chatId)).not.toHaveProperty("delegator")
+    setDelegatorMode(false)
+    const offSeparate = await orchestrator.createChat(other, { message: "and more", title: "And more", subchat: false })
+    expect(store.getChat(offSeparate.chatId)).not.toHaveProperty("delegator")
+
+    // A provider without the Kanna tools cannot be asked for as one.
+    await expect(orchestrator.createChat(root, { message: "x", title: "X", provider: "grok", delegator: true })).rejects.toThrow("cannot be a delegator")
+  })
+
+  test("adopting a chat does not change its role", async () => {
+    const context = await setup({ delegatorMode: true })
+    const { orchestrator, store, codex, userChat } = context
+    const root = await delegatorChat(context)
+    const other = await delegatorChat(context, "another delegator")
+    const plain = await userChat("a chat of the user's")
+    for (const chatId of [other, plain]) codex.finish(chatId, "done")
+    await until(() => [other, plain].every((chatId) => orchestrator.readChat({ chatId }).chat.status === "completed"))
+
+    await orchestrator.sendMessage(root, { chatId: other, message: "take the docs", title: "another delegator" })
+    await orchestrator.sendMessage(root, { chatId: plain, message: "look at this", title: "a chat of the user's" })
+    expect(store.getChat(other)).toMatchObject({ parentChatId: root, adopted: true, delegator: true })
+    expect(store.getChat(plain)).toMatchObject({ parentChatId: root, adopted: true })
+    expect(store.getChat(plain)).not.toHaveProperty("delegator")
+  })
+
+  test("a fork keeps its source's role unless it is asked for another", async () => {
+    const context = await setup({ delegatorMode: true })
+    const { orchestrator, store, codex } = context
+    const root = await delegatorChat(context)
+    const worker = await orchestrator.createChat(root, { message: "audit the parser", title: "Parser audit" })
+    codex.turn(worker.chatId).events.push({ type: "session_token", sessionToken: "thread-worker" })
+    codex.finish(worker.chatId, "Found two bugs.")
+    await until(() => orchestrator.readChat({ chatId: worker.chatId }).chat.status === "completed")
+
+    const workerFork = await orchestrator.forkChat(root, { chatId: worker.chatId, title: "Parser fixes" })
+    expect(store.getChat(workerFork.chatId)).not.toHaveProperty("delegator")
+    const promoted = await orchestrator.forkChat(root, { chatId: worker.chatId, title: "Parser rewrite", delegator: true })
+    expect(store.getChat(promoted.chatId)).toMatchObject({ delegator: true })
+    expect(store.getChat(worker.chatId)).not.toHaveProperty("delegator")
+  })
+
+  test("update_chat flips a chat's role, says when it takes effect, and refuses a provider without the tools", async () => {
+    const context = await setup()
+    const { orchestrator, store, userChat } = context
+    const root = await userChat("do the thing")
+    const made = await orchestrator.updateChat(root, { delegator: true })
+    expect(store.getChat(root)).toMatchObject({ delegator: true })
+    expect(made).toMatchObject({ delegator: true, roleNote: expect.stringContaining("next turn") })
+    const unmade = await orchestrator.updateChat(root, { delegator: false })
+    expect(store.getChat(root)).not.toHaveProperty("delegator")
+    expect(unmade).toMatchObject({ roleNote: expect.stringContaining("works directly") })
+    // No flip, no note.
+    expect(await orchestrator.updateChat(root, { delegator: false })).not.toHaveProperty("roleNote")
+    // A provider staged for the next turn counts, and nothing is changed when it is refused.
+    await expect(orchestrator.updateChat(root, { delegator: true, provider: "grok" })).rejects.toThrow("cannot be a delegator")
+    expect(store.getChat(root)).not.toHaveProperty("delegator")
+    expect(store.getChat(root)?.nextRun).toBeUndefined()
   })
 })
 
@@ -1952,22 +2560,6 @@ describe("adopting", () => {
     expect(store.getQueuedMessages(root)).toHaveLength(0)
   })
 
-  test("wait_for_chats takes an adopted chat's result, so it does not also arrive as a report", async () => {
-    const { orchestrator, codex, store, userChat } = await setup()
-    const root = await userChat()
-    const other = await userChat("something else")
-    codex.finish(other, "done")
-    await until(() => orchestrator.readChat({ chatId: other }).chat.status === "completed")
-    await orchestrator.sendMessage(root, { chatId: other, message: "rebase", adopt: true })
-
-    const waiting = orchestrator.waitForChats(root, { chatIds: [other], timeoutMs: 5_000 })
-    codex.finish(other, "rebased")
-    expect(await waiting).toMatchObject({ timedOut: false, chats: [{ chatId: other, finalMessage: "rebased" }] })
-    await Bun.sleep(30)
-    expect(store.getChat(other)?.reportOwed).toBeUndefined()
-    expect(store.getQueuedMessages(root)).toHaveLength(0)
-  })
-
   test("an agent adopts through send_message, and other fields are still refused", async () => {
     const { orchestrator, store, userChat } = await setup()
     const root = await userChat()
@@ -1983,27 +2575,11 @@ describe("adopting", () => {
     expect(refused.isError).toBe(true)
     expect(store.getChat(other)).not.toHaveProperty("parentChatId")
 
-    const sent = await runtime.execute("send_message", { chatId: other, message: "rebase", adopt: true })
+    const sent = await runtime.execute("send_message", { chatId: other, message: "rebase", adopt: true, title: store.getChat(other)!.title })
     expect(JSON.parse(sent.content[0]!.text)).toMatchObject({ chatId: other, parentChatId: root, adopted: true })
     expect(store.getChat(other)).toMatchObject({ parentChatId: root, adopted: true, reportOwed: true })
   })
 
-  test("a wait the old parent had open does not take the new parent's report", async () => {
-    const { orchestrator, codex, store, userChat } = await setup()
-    const root = await userChat()
-    const other = await userChat("something else")
-    const child = await orchestrator.createChat(root, { message: "work" })
-    const waiting = orchestrator.waitForChats(root, { chatIds: [child.chatId], timeoutMs: 5_000 })
-    await orchestrator.sendMessage(other, { chatId: child.chatId, message: "report to me", adopt: true })
-
-    codex.finish(child.chatId, "one")
-    await until(() => codex.turnsFor(child.chatId).length === 2)
-    codex.finish(child.chatId, "two")
-    // The old parent still gets what it was blocked on, straight from the wait.
-    expect(await waiting).toMatchObject({ chats: [{ chatId: child.chatId, finalMessage: "two" }] })
-    await until(() => store.getQueuedMessages(other).length === 1, "the report to the new parent")
-    expect(store.getQueuedMessages(other)[0]!.content).toContain("two")
-  })
 })
 
 describe("the tools", () => {
@@ -2024,19 +2600,21 @@ describe("the tools", () => {
     }
 
     expect((await call("get_context", {})).value.chat.chatId).toBe(root)
-    const created = await call("create_chat", { message: "audit", title: "Audit" })
+    const created = await call("create_chat", { message: "audit", title: "Audit", delegator: false })
     expect(created.value).toMatchObject({ title: "Audit", parentChatId: root })
     // What the transcript keeps is what the chat card is drawn from: the
     // call as an inline `chat` tool, and the result as an object naming the chat.
     expect(emitted[2]).toMatchObject({ kind: "tool_call", tool: { toolKind: "chat", toolName: "create_chat", input: { payload: { message: "audit" } } } })
     expect(emitted[3]).toMatchObject({ kind: "tool_result", content: { chatId: created.value.chatId, title: "Audit" } })
     expect(splitTranscriptEntry(emitted[2]!, () => true).payload).toBeNull()
-    const waiting = call("wait_for_chats", { chatIds: [created.value.chatId], timeoutSeconds: 5 })
+    // Its result comes back as a report, not through a tool.
     codex.finish(created.value.chatId, "audited")
-    expect((await waiting).value).toMatchObject({ timedOut: false, chats: [{ finalMessage: "audited" }] })
+    await until(() => store.getQueuedMessages(root).length === 1, "the report")
+    expect(store.getQueuedMessages(root)[0]!.content).toContain("audited")
+    expect(await call("wait_for_chats", { chatIds: [created.value.chatId] })).toMatchObject({ isError: true })
     expect((await call("list_chats", { parentChatId: root })).value.total).toBe(1)
     expect((await call("read_chat", { chatId: created.value.chatId })).value.entries).toHaveLength(2)
-    expect((await call("set_schedule", { message: "ping", inMinutes: 5 })).value.target).toEqual({ kind: "chat", chatId: root })
+    expect((await call("set_schedule", { message: "ping", newChat: false, inMinutes: 5 })).value.target).toEqual({ kind: "chat", chatId: root })
     // A schedule's card is drawn from the same two things a chat's is.
     const scheduleCall = emitted.find((entry) => entry.kind === "tool_call" && entry.tool.toolName === "set_schedule")!
     expect(scheduleCall).toMatchObject({ tool: { toolKind: "schedule", input: { payload: { message: "ping", inMinutes: 5 } } } })
@@ -2048,6 +2626,425 @@ describe("the tools", () => {
     expect(await call("cancel_chat", { chatId: root })).toMatchObject({ isError: true })
     expect(await call("read_chat", { chatId: "nope" })).toMatchObject({ isError: true, value: expect.stringContaining("list_chats") })
     expect(await call("create_chat", { message: "x", extra: 1 })).toMatchObject({ isError: true })
-    expect(store.getQueuedMessages(root)).toHaveLength(0)
+    expect(store.getQueuedMessages(root)).toHaveLength(1)
+  })
+})
+
+describe("sidebar visibility", () => {
+  /** A delegator the user made, with a turn open in it. */
+  async function delegatorChat(context: Awaited<ReturnType<typeof setup>>) {
+    const { store, project, agent, codex } = context
+    const chat = await store.createChat(project.id, undefined, { delegator: true })
+    await agent.send({ type: "chat.send", chatId: chat.id, provider: "codex", content: "ship the release" })
+    await until(() => codex.turnsFor(chat.id).length === 1, "the delegator's turn")
+    return chat.id
+  }
+
+  /** A chat the user started whose turn has ended with a session, so it can be forked. */
+  async function forkable(context: Awaited<ReturnType<typeof setup>>, content = "something to fork") {
+    const { codex, orchestrator, userChat } = context
+    const chatId = await userChat(content)
+    codex.turn(chatId).events.push({ type: "session_token", sessionToken: `thread-${chatId}` })
+    codex.finish(chatId, "done")
+    await until(() => orchestrator.readChat({ chatId }).chat.status === "completed", "the source's turn")
+    return chatId
+  }
+
+  function hidden(context: Awaited<ReturnType<typeof setup>>, chatId: string) {
+    const { store, agent } = context
+    const row = deriveSidebarData(store.state, agent.getChatStatuses()).projectGroups[0]!.chats.find((chat) => chat.chatId === chatId)!
+    // The record, the row and the lists all say the same.
+    expect(row.hidden).toBe(Boolean(store.getChat(chatId)!.hidden))
+    return row.hidden
+  }
+
+  test("each way a chat comes to be gets the place it had before the field", async () => {
+    const context = await setup()
+    const { orchestrator, store, project, agent, userChat } = context
+    const commands = createChatCommands({ store, agent, analytics: NoopAnalyticsReporter })
+    const root = await userChat()
+
+    // The user's own: the store, the command the client sends, a fork from the UI.
+    expect(hidden(context, root)).toBe(false)
+    expect(hidden(context, (await commands.create(project.id)).result.chatId)).toBe(false)
+    const source = await forkable(context)
+    expect(hidden(context, (await commands.fork(source)).result.chatId)).toBe(false)
+
+    // An agent's: a sub-chat by default, a separate chat on request.
+    expect(hidden(context, (await orchestrator.createChat(root, { message: "audit" })).chatId)).toBe(true)
+    expect(hidden(context, (await orchestrator.createChat(root, { message: "separate", subchat: false })).chatId)).toBe(false)
+    // A fork handed work reports back, so it is hidden; one left idle, or made separate, is listed.
+    expect(hidden(context, (await orchestrator.forkChat(root, { chatId: source, message: "go on", title: "Go on" })).chatId)).toBe(true)
+    expect(hidden(context, (await orchestrator.forkChat(root, { chatId: source, title: "Idle copy" })).chatId)).toBe(false)
+    expect(hidden(context, (await orchestrator.forkChat(root, { chatId: source, message: "go on", title: "Mine", subchat: false })).chatId)).toBe(false)
+
+    // A delegator's, whatever it passes about the parent.
+    const delegator = await delegatorChat(context)
+    expect(hidden(context, (await orchestrator.createChat(delegator, { message: "work", subchat: false })).chatId)).toBe(true)
+    expect(hidden(context, (await orchestrator.forkChat(delegator, { chatId: source, title: "Copy", subchat: false })).chatId)).toBe(true)
+  })
+
+  test("adopting keeps a listed chat listed and lists a hidden one, as the parent rule did", async () => {
+    const context = await setup()
+    const { orchestrator, store, codex, userChat } = context
+    const root = await userChat()
+    const other = await userChat("something else")
+    const elsewhere = await userChat("a third thing")
+    const theirs = await orchestrator.createChat(elsewhere, { message: "work" })
+    expect(hidden(context, theirs.chatId)).toBe(true)
+
+    await orchestrator.sendMessage(root, { chatId: other, message: "rebase", title: "Rebase", adopt: true })
+    expect(store.getChat(other)).toMatchObject({ parentChatId: root, adopted: true })
+    expect(hidden(context, other)).toBe(false)
+
+    // A failed adoption puts it back under the parent that started it, hidden again.
+    codex.finish(theirs.chatId, "done")
+    await until(() => store.getQueuedMessages(elsewhere).length === 1, "the sub-chat's report")
+    const startTurn = codex.startTurn.bind(codex)
+    codex.startTurn = async () => { throw new Error("provider is down") }
+    await expect(orchestrator.sendMessage(root, { chatId: theirs.chatId, message: "hi", title: "Work", adopt: true })).rejects.toThrow("did not start")
+    codex.startTurn = startTurn
+    expect(store.getChat(theirs.chatId)).toMatchObject({ parentChatId: elsewhere })
+    expect(hidden(context, theirs.chatId)).toBe(true)
+
+    await orchestrator.sendMessage(root, { chatId: theirs.chatId, message: "report to me", title: "Work", adopt: true })
+    expect(hidden(context, theirs.chatId)).toBe(false)
+  })
+
+  test("showInSidebar lists a sub-chat that still reports to its parent, a delegator's included", async () => {
+    const context = await setup()
+    const { orchestrator, store, codex, userChat } = context
+    const root = await userChat()
+    const listed = await orchestrator.createChat(root, { message: "audit", showInSidebar: true })
+    expect(listed).toMatchObject({ parentChatId: root })
+    expect(listed).not.toHaveProperty("hidden")
+    expect(hidden(context, listed.chatId)).toBe(false)
+    expect(store.getChat(listed.chatId)).toMatchObject({ reportOwed: true })
+    const source = await forkable(context)
+    expect(hidden(context, (await orchestrator.forkChat(root, { chatId: source, message: "go on", title: "Go on", showInSidebar: true })).chatId)).toBe(false)
+
+    // A chat with no parent has to be listed: nothing else would show it.
+    await expect(orchestrator.createChat(root, { message: "x", subchat: false, showInSidebar: false })).rejects.toThrow("has to be in the sidebar")
+    await expect(orchestrator.forkChat(root, { chatId: source, title: "x", showInSidebar: false })).rejects.toThrow("has to be in the sidebar")
+
+    const delegator = await delegatorChat(context)
+    const visible = await orchestrator.createChat(delegator, { message: "churn risk", title: "Churn risk", showInSidebar: true })
+    expect(visible).toMatchObject({ parentChatId: delegator })
+    expect(hidden(context, visible.chatId)).toBe(false)
+    // Still the delegator's: it reports there.
+    codex.finish(visible.chatId, "Three accounts at risk.")
+    await until(() => store.getQueuedMessages(delegator).length === 1, "the report")
+    expect(store.getQueuedMessages(delegator)[0]).toMatchObject({ source: { kind: "report", chatIds: [visible.chatId] } })
+  })
+
+  test("send_message shows or hides the sender's own sub-chats, and only those", async () => {
+    const context = await setup()
+    const { orchestrator, store, codex, userChat, prompts } = context
+    const delegator = await delegatorChat(context)
+    const churn = await orchestrator.createChat(delegator, { message: "churn risk", title: "Churn risk" })
+    expect(hidden(context, churn.chatId)).toBe(true)
+    codex.finish(churn.chatId, "done")
+    await until(() => orchestrator.readChat({ chatId: churn.chatId }).chat.status === "completed")
+
+    // Detached into the sidebar, still the delegator's.
+    await orchestrator.sendMessage(delegator, { chatId: churn.chatId, message: "keep going", title: "Churn risk", showInSidebar: true })
+    expect(hidden(context, churn.chatId)).toBe(false)
+    expect(store.getChat(churn.chatId)).toMatchObject({ parentChatId: delegator })
+    codex.finish(churn.chatId, "done again")
+    await until(() => orchestrator.readChat({ chatId: churn.chatId }).chat.status === "completed")
+    await orchestrator.sendMessage(delegator, { chatId: churn.chatId, message: "tidy up", title: "Churn risk", showInSidebar: false })
+    expect(hidden(context, churn.chatId)).toBe(true)
+
+    // Not a chat of its own: refused before anything is sent.
+    const root = await userChat()
+    const other = await forkable(context, "the user's own")
+    const before = prompts(other).length
+    await expect(orchestrator.sendMessage(root, { chatId: other, message: "hi", title: "Theirs", showInSidebar: false })).rejects.toThrow("only for a sub-chat of this chat")
+    expect(prompts(other)).toHaveLength(before)
+    expect(hidden(context, other)).toBe(false)
+    // Adopted in the same call, it is one.
+    await orchestrator.sendMessage(root, { chatId: other, message: "hi", title: "Theirs", adopt: true, showInSidebar: false })
+    expect(store.getChat(other)).toMatchObject({ parentChatId: root, adopted: true })
+    expect(hidden(context, other)).toBe(true)
+  })
+
+  test("the tools take showInSidebar on create, fork and send", async () => {
+    const context = await setup()
+    const { orchestrator, store, userChat } = context
+    const root = await userChat()
+    const runtime = new KannaToolRuntime({
+      chatId: root,
+      cwd: "/tmp",
+      emit: async () => {},
+      requestInput: async () => ({}),
+      orchestration: orchestrator,
+    })
+    const call = async (name: string, input: unknown) => {
+      const result = await runtime.execute(name, input)
+      return result.isError ? { error: result.content[0]!.text } : JSON.parse(result.content[0]!.text)
+    }
+    const created = await call("create_chat", { message: "audit", title: "Audit", showInSidebar: true, delegator: false })
+    expect(store.getChat(created.chatId)).toMatchObject({ parentChatId: root })
+    expect(store.getChat(created.chatId)).not.toHaveProperty("hidden")
+    const source = await forkable(context)
+    const forked = await call("fork_chat", { chatId: source, message: "go on", title: "Go on", showInSidebar: true })
+    expect(store.getChat(forked.chatId)).not.toHaveProperty("hidden")
+    await call("send_message", { chatId: created.chatId, message: "more", title: "Audit", showInSidebar: false })
+    expect(store.getChat(created.chatId)?.hidden).toBe(true)
+    expect(await call("send_message", { chatId: source, message: "hi", title: "x", showInSidebar: true })).toMatchObject({ error: expect.stringContaining("adopt") })
+    runtime.abort()
+  })
+})
+
+describe("update_chat settings", () => {
+  /** A sub-chat of `parent` whose first turn has ended. */
+  async function idleSubchat(context: Awaited<ReturnType<typeof setup>>, parent: string) {
+    const { orchestrator, codex } = context
+    const child = await orchestrator.createChat(parent, { message: "audit the parser", title: "Parser audit" })
+    codex.finish(child.chatId, "done")
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed", "the sub-chat's turn")
+    return child.chatId
+  }
+
+  test("showInSidebar lists or hides the caller's own sub-chats, without a turn", async () => {
+    const context = await setup()
+    const { orchestrator, store, codex, userChat, prompts, pushes } = context
+    const root = await userChat()
+    const child = await idleSubchat(context, root)
+    expect(store.getChat(child)?.hidden).toBe(true)
+    const turns = codex.turnsFor(child).length
+    const sent = prompts(child).length
+
+    pushes.length = 0
+    expect(await orchestrator.updateChat(root, { chatId: child, showInSidebar: true })).not.toHaveProperty("hidden")
+    expect(store.getChat(child)).not.toHaveProperty("hidden")
+    expect(pushes).toContainEqual(expect.objectContaining({ sidebar: true, chatIds: [child] }))
+    await orchestrator.updateChat(root, { chatId: child, showInSidebar: false })
+    expect(store.getChat(child)?.hidden).toBe(true)
+    // Still the root's, and nothing was sent.
+    expect(store.getChat(child)).toMatchObject({ parentChatId: root })
+    expect(codex.turnsFor(child)).toHaveLength(turns)
+    expect(prompts(child)).toHaveLength(sent)
+    expect(orchestrator.readChat({ chatId: child }).chat.status).toBe("completed")
+  })
+
+  test("showInSidebar is refused for a chat that is not the caller's, before anything changes", async () => {
+    const context = await setup()
+    const { orchestrator, store, userChat, codex } = context
+    const root = await userChat()
+    const other = await userChat("the user's own")
+    codex.finish(other, "done")
+    await until(() => orchestrator.readChat({ chatId: other }).chat.status === "completed", "the user's turn")
+    // Another chat's sub-chat is no more the caller's than the user's own chat is.
+    const elsewhere = await userChat("a third thing")
+    const theirs = await idleSubchat(context, elsewhere)
+
+    await expect(orchestrator.updateChat(root, { chatId: other, title: "Renamed", showInSidebar: false })).rejects.toThrow("only for a sub-chat of this chat")
+    expect(store.getChat(other)).not.toHaveProperty("hidden")
+    expect(store.getChat(other)?.title).not.toBe("Renamed")
+    await expect(orchestrator.updateChat(root, { chatId: theirs, showInSidebar: true })).rejects.toThrow("only for a sub-chat of this chat")
+    expect(store.getChat(theirs)?.hidden).toBe(true)
+
+    // Adopted, it is the caller's.
+    await orchestrator.sendMessage(root, { chatId: other, message: "rebase", title: "Rebase", adopt: true })
+    codex.finish(other, "rebased")
+    await until(() => orchestrator.readChat({ chatId: other }).chat.status === "completed", "the adopted turn")
+    await orchestrator.updateChat(root, { chatId: other, showInSidebar: false })
+    expect(store.getChat(other)?.hidden).toBe(true)
+  })
+
+  test("run settings are staged for the next turn without starting one", async () => {
+    const context = await setup()
+    const { orchestrator, store, codex, userChat, prompts } = context
+    const root = await userChat()
+    const child = await idleSubchat(context, root)
+    const turns = codex.turnsFor(child).length
+
+    const updated = await orchestrator.updateChat(root, { chatId: child, model: "gpt-5.5", effort: "minimal", planMode: true })
+    expect(updated).toMatchObject({ nextRun: { provider: "codex", model: "gpt-5.5", effort: "minimal", planMode: true } })
+    expect(codex.turnsFor(child)).toHaveLength(turns)
+    expect(prompts(child)).toHaveLength(1)
+    // Staging again changes what is staged, keeping the rest.
+    await orchestrator.updateChat(root, { chatId: child, planMode: false })
+    expect(store.getChat(child)?.nextRun).toMatchObject({ model: "gpt-5.5", effort: "minimal", planMode: false })
+
+    // A message that names nothing runs with them, and uses them up.
+    await orchestrator.sendMessage(root, { chatId: child, message: "carry on", title: "Parser audit" })
+    await until(() => codex.turnsFor(child).length === turns + 1, "the next turn")
+    expect(codex.turn(child)).toMatchObject({ model: "gpt-5.5", effort: "minimal", planMode: false })
+    expect(store.getChat(child)).not.toHaveProperty("nextRun")
+  })
+
+  test("a message queued before the settings were staged keeps its own, and leaves them for the next", async () => {
+    const context = await setup()
+    const { orchestrator, store, codex, userChat } = context
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "audit the parser", title: "Parser audit" })
+    const queued = await orchestrator.sendMessage(root, { chatId: child.chatId, message: "and the lexer", title: "Parser audit" })
+    expect(queued).toMatchObject({ started: false })
+    await orchestrator.updateChat(root, { chatId: child.chatId, model: "gpt-5.4" })
+
+    codex.finish(child.chatId, "parser done")
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the queued turn")
+    expect(codex.turn(child.chatId).model).not.toBe("gpt-5.4")
+    expect(store.getChat(child.chatId)?.nextRun).toMatchObject({ model: "gpt-5.4" })
+
+    codex.finish(child.chatId, "lexer done")
+    await until(() => orchestrator.readChat({ chatId: child.chatId }).chat.status === "completed", "the queued turn's end")
+    await orchestrator.sendMessage(root, { chatId: child.chatId, message: "now the tests", title: "Parser audit" })
+    await until(() => codex.turnsFor(child.chatId).length === 3, "the turn after")
+    expect(codex.turn(child.chatId).model).toBe("gpt-5.4")
+    expect(store.getChat(child.chatId)).not.toHaveProperty("nextRun")
+  })
+
+  test("invalid settings are refused and stage nothing", async () => {
+    const context = await setup()
+    const { orchestrator, store, userChat } = context
+    const root = await userChat()
+    const child = await idleSubchat(context, root)
+
+    await expect(orchestrator.updateChat(root, { chatId: child, provider: "gemini" as never })).rejects.toThrow("Unknown provider")
+    await expect(orchestrator.updateChat(root, { chatId: child, model: "gpt-9" })).rejects.toThrow("has no model \"gpt-9\"")
+    await expect(orchestrator.updateChat(root, { chatId: child, model: "gpt-5.5", effort: "ultra" })).rejects.toThrow("has no \"ultra\" effort")
+    await expect(orchestrator.updateChat(root, { chatId: child, provider: "cursor", effort: "high" })).rejects.toThrow("no reasoning effort")
+    // The same rules hold on a message.
+    await expect(orchestrator.sendMessage(root, { chatId: child, message: "x", title: "Parser audit", model: "gpt-9" })).rejects.toThrow("has no model")
+    expect(store.getChat(child)).not.toHaveProperty("nextRun")
+
+    // A chat in plan mode keeps the chats it reaches in plan mode.
+    const planner = await userChat("plan it", { planMode: true })
+    const planned = await orchestrator.createChat(planner, { message: "look around", title: "Survey" })
+    await expect(orchestrator.updateChat(planner, { chatId: planned.chatId, planMode: false })).rejects.toThrow("plan mode")
+    expect(store.getChat(planned.chatId)).not.toHaveProperty("nextRun")
+  })
+
+  test("the update_chat tool takes showInSidebar and run settings", async () => {
+    const context = await setup()
+    const { orchestrator, store, userChat } = context
+    const root = await userChat()
+    const child = await idleSubchat(context, root)
+    const runtime = new KannaToolRuntime({
+      chatId: root,
+      cwd: "/tmp",
+      emit: async () => {},
+      requestInput: async () => ({}),
+      orchestration: orchestrator,
+    })
+    const call = async (name: string, input: unknown) => {
+      const result = await runtime.execute(name, input)
+      return result.isError ? { error: result.content[0]!.text } : JSON.parse(result.content[0]!.text)
+    }
+    expect(await call("update_chat", { chatId: child, showInSidebar: true, model: "gpt-5.4", effort: "high" }))
+      .toMatchObject({ chatId: child, nextRun: { provider: "codex", model: "gpt-5.4", effort: "high" } })
+    expect(store.getChat(child)).not.toHaveProperty("hidden")
+    expect(await call("update_chat", { chatId: child, effort: "turbo" })).toMatchObject({ error: expect.stringContaining("turbo") })
+    runtime.abort()
+  })
+})
+
+describe("stopping a chat with sub-chats", () => {
+  test("stopping only the turn leaves the sub-chats running, and their results still come back", async () => {
+    const { orchestrator, codex, store, agent, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "audit the parser" })
+
+    await agent.cancel(root, { cascade: false })
+    expect(codex.turnsFor(child.chatId)[0]!.open).toBe(true)
+    expect(store.getChat(child.chatId)?.reportOwed).toBe(true)
+
+    codex.finish(child.chatId, "Found two bugs.")
+    await until(() => codex.turnsFor(root).length === 2, "the report to wake the stopped parent")
+    expect(codex.turn(root).content).toContain("Found two bugs.")
+  })
+
+  test("a send to a chat waiting on its sub-chats starts its turn and leaves them running", async () => {
+    const { orchestrator, codex, store, agent, commands, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "run the benchmarks" })
+    codex.finish(root, "Benchmarks are running.")
+    await until(() => agent.getChatStatuses().get(root) === "waiting_on_subagent", "the parent to wait")
+
+    await commands.send({ type: "chat.send", chatId: root, provider: "codex", content: "and the cold start" })
+    await until(() => codex.turnsFor(root).length === 2, "the user's turn")
+    expect(codex.turnsFor(child.chatId)[0]!.open).toBe(true)
+    expect(store.getChat(child.chatId)?.reportOwed).toBe(true)
+  })
+
+  test("a send that interrupts the turn stops only the turn: the sub-chats go on and report", async () => {
+    const { orchestrator, codex, store, commands, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "audit the parser" })
+
+    await commands.enqueue({ type: "message.enqueue", chatId: root, provider: "codex", content: "look at the lexer first", steer: true })
+    await until(() => codex.turnsFor(root).length === 2, "the steered turn")
+    expect(codex.turnsFor(root)[0]!.open).toBe(false)
+    expect(codex.turnsFor(child.chatId)[0]!.open).toBe(true)
+    expect(store.getChat(child.chatId)?.reportOwed).toBe(true)
+
+    codex.finish(root, "Looking at the lexer.")
+    codex.finish(child.chatId, "Found two bugs.")
+    await until(() => codex.turnsFor(root).length === 3, "the report")
+    expect(codex.turn(root).content).toContain("Found two bugs.")
+  })
+
+  test("cancel_chat without cascade stops the chat and not the chats under it", async () => {
+    const { orchestrator, codex, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "lead the audit" })
+    const grandchild = await orchestrator.createChat(child.chatId, { message: "read the lexer" })
+
+    await orchestrator.cancelChat(root, child.chatId, { cascade: false })
+    expect(codex.turnsFor(child.chatId)[0]!.open).toBe(false)
+    expect(codex.turnsFor(grandchild.chatId)[0]!.open).toBe(true)
+  })
+
+  // What happened in a delegator: the user stopped its turn, the cascade
+  // stopped a sub-chat with the delegator's follow-up queued, and the queue
+  // sat there with nothing to say it would never start.
+  test("a sub-chat stopped with its parent holds its queue, says so, and reports once resumed", async () => {
+    const { orchestrator, codex, store, agent, userChat } = await setup()
+    const root = await userChat()
+    const child = await orchestrator.createChat(root, { message: "ship the toggle" })
+    const queued = await orchestrator.sendMessage(root, { chatId: child.chatId, message: "scope change: only the toggle" })
+    expect(queued.queuedMessageId).toBeDefined()
+
+    await agent.cancel(root)
+    await until(() => store.getChat(child.chatId)?.lastTurnOutcome === "cancelled", "the sub-chat to stop")
+    // Held, not drained: the stop released the report too.
+    expect(codex.turnsFor(child.chatId)).toHaveLength(1)
+    expect(store.getChat(child.chatId)?.reportOwed).toBeFalsy()
+
+    // Shown as paused, to agents and to the user.
+    expect(orchestrator.listChats({ parentChatId: root }).chats[0]).toMatchObject({ status: "cancelled", queuedMessages: 1, queuePaused: true })
+    const snapshot = deriveChatSnapshot(store.state, agent.getChatStatuses(), new Set(), child.chatId, (id) => store.getClientTranscript(id))
+    expect(snapshot?.runtime.queuePaused).toBe(true)
+    // The parent's next turn is told.
+    await agent.send({ type: "chat.send", chatId: root, provider: "codex", content: "where are we?" })
+    await until(() => codex.turnsFor(root).length === 2, "the parent's next turn")
+    expect(codex.turn(root).content).toContain("Their queues are paused")
+    expect(codex.turn(root).content).toContain(`chat id ${child.chatId}`)
+
+    // Sent now, the parent's message runs, and its result is the parent's again.
+    await orchestrator.updateQueuedMessage({ chatId: child.chatId, queuedMessageId: queued.queuedMessageId!, action: "send_now" })
+    await until(() => codex.turnsFor(child.chatId).length === 2, "the queued message's turn")
+    expect(codex.turn(child.chatId).content).toContain("scope change: only the toggle")
+    expect(store.getChat(child.chatId)?.reportOwed).toBe(true)
+    expect(orchestrator.listChats({ parentChatId: root }).chats[0]).not.toHaveProperty("queuePaused")
+
+    codex.finish(child.chatId, "Shipped the toggle.")
+    await until(() => store.getQueuedMessages(root).length === 1, "the report, behind the parent's turn")
+    expect(store.getQueuedMessages(root)[0]!.content).toContain("Shipped the toggle.")
+  })
+
+  test("the task log marks an adopted sub-chat, which a stop leaves running", async () => {
+    const { orchestrator, userChat } = await setup()
+    const root = await userChat()
+    const other = await userChat("something else")
+    const child = await orchestrator.createChat(root, { message: "work" })
+    await orchestrator.sendMessage(root, { chatId: other, message: "rebase", adopt: true })
+
+    const rows = orchestrator.getChildActivities(root)
+    expect(rows.find((row) => row.chatId === child.chatId)).not.toHaveProperty("adopted")
+    expect(rows.find((row) => row.chatId === other)).toMatchObject({ adopted: true, status: "running" })
   })
 })

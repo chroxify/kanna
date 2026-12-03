@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { KANNA_CHAT_LINK_INSTRUCTIONS } from "../shared/chat-links"
 import { buildKannaAgentTrailer } from "./attribution"
-import { buildKannaSystemInstructions, buildKannaSystemMessage, KANNA_DELEGATOR_INSTRUCTIONS, KANNA_ORCHESTRATION_INSTRUCTIONS, KANNA_VISUALIZATION_INSTRUCTIONS } from "./harness-instructions"
+import { buildKannaSystemInstructions, buildKannaSystemMessage, buildKannaToolCliInstructions, KANNA_DELEGATOR_INSTRUCTIONS, KANNA_ORCHESTRATION_INSTRUCTIONS, KANNA_VISUALIZATION_INSTRUCTIONS } from "./harness-instructions"
+import { kannaCliCommand } from "./secrets"
 import { KANNA_TOOL_DESCRIPTION_LIMIT, KANNA_TOOL_NAMES, kannaToolSpecs } from "./kanna-tools"
 import { SHOW_VISUALIZATION_TOOL } from "./kanna-visualization-tool"
-import { KANNA_VISUALIZATION_CONTRACT, KANNA_VISUALIZATION_SKILL_INSTRUCTIONS } from "./visualization-instructions"
+import { KANNA_VISUALIZATION_CONTRACT, KANNA_VISUALIZATION_SKILL_INSTRUCTIONS, VISUALIZATION_DESIGN_WIDTH } from "./visualization-instructions"
 import { VISUALIZATION_EXPAND_BUTTON, VISUALIZATION_MAX_HEIGHT } from "../shared/visualization"
 
 const AGENT_ID = "claude/claude-opus-5"
@@ -25,8 +26,10 @@ describe("buildKannaSystemInstructions", () => {
   test("tells a delegator to hand work on, and no other chat", () => {
     for (const build of [buildKannaSystemInstructions, buildKannaSystemMessage]) {
       expect(build(AGENT_ID, { delegator: true })).toContain(KANNA_DELEGATOR_INSTRUCTIONS)
-      expect(build(AGENT_ID)).not.toContain("delegator")
-      expect(build(AGENT_ID, { delegator: false })).not.toContain("delegator")
+      // Every chat with the tools is told of the `delegator` choice on
+      // create_chat, but only a delegator is told it is one.
+      expect(build(AGENT_ID)).not.toContain("# This chat is a delegator")
+      expect(build(AGENT_ID, { delegator: false })).not.toContain("# This chat is a delegator")
       // It hands work on with the chat tools, so a harness without them is not told to.
       expect(build(AGENT_ID, { delegator: true, tools: false })).not.toContain("delegator")
     }
@@ -38,17 +41,48 @@ describe("buildKannaSystemInstructions", () => {
       .toBe(KANNA_DELEGATOR_INSTRUCTIONS.length + 2)
   })
 
-  test("what a delegator is told covers the five things, with tools that exist", () => {
-    expect(KANNA_DELEGATOR_INSTRUCTIONS).toContain("almost always hand it to another chat")
-    expect(KANNA_DELEGATOR_INSTRUCTIONS).toContain("If one already covers that area")
-    expect(KANNA_DELEGATOR_INSTRUCTIONS).toContain("has this chat as its parent")
-    expect(KANNA_DELEGATOR_INSTRUCTIONS).toContain("`adopt: true` on `send_message`")
-    expect(KANNA_DELEGATOR_INSTRUCTIONS).toContain("Several unrelated tasks in one message go to several chats.")
-    expect(KANNA_DELEGATOR_INSTRUCTIONS).toContain("Do not redo")
-    const named = [...KANNA_DELEGATOR_INSTRUCTIONS.matchAll(/`([a-z_]+)`/g)].map((match) => match[1]!)
-    for (const name of named) expect(KANNA_TOOL_NAMES as readonly string[]).toContain(name)
+  test("every chat with the tools is told one chat is one piece of work, and to fork for new work", () => {
+    expect(KANNA_ORCHESTRATION_INSTRUCTIONS).toContain("Each chat is one piece of work, and its title (required on `create_chat`, `fork_chat` and `send_message`) says what.")
+    expect(KANNA_ORCHESTRATION_INSTRUCTIONS).toContain("prefer a fork to retitling a chat")
+    // The tool requires the choice, so the instructions say what each side means.
+    expect(KANNA_ORCHESTRATION_INSTRUCTIONS).toContain("`create_chat` needs a choice of `delegator: false` for a chat that does the work itself")
+    expect(KANNA_ORCHESTRATION_INSTRUCTIONS).toContain("`delegator: true` for one that coordinates sub-chats of its own")
+    expect(KANNA_ORCHESTRATION_INSTRUCTIONS).toContain("So does `set_schedule` with `newChat: true`.")
+    // set_schedule requires where the runs go, and one existing chat is the usual answer.
+    expect(KANNA_ORCHESTRATION_INSTRUCTIONS).toContain("A new schedule needs `newChat`: `newChat: false` sends every run to one existing chat")
+    expect(KANNA_ORCHESTRATION_INSTRUCTIONS).toContain("`newChat: true` starts a new chat on each run, only for runs that are each independent")
+    expect(KANNA_ORCHESTRATION_INSTRUCTIONS).not.toMatch(/ticket|checkpoint/i)
+  })
+
+  test("a delegator keeps each chat one timeline of one piece of work, and reuses a chat by forking it", () => {
+    const told = KANNA_DELEGATOR_INSTRUCTIONS
+    expect(told).toContain("Each chat under this one is a self-contained timeline of one piece of work, and its title says what that work is.")
+    expect(told).toContain("The chat list is the user's record of what was worked on")
+    expect(told).toContain("New work goes to a new chat: `create_chat`, titled for that work, with `delegator: false` unless it should run chats of its own.")
+    expect(told).toContain("To reuse a chat's context for new work, fork it: `fork_chat`, titled for the new work.")
+    expect(told).toContain("Never point an existing chat at different work.")
+    expect(told).toContain("Follow-ups on a chat's own work go to it with `send_message`, passing its current title")
+    expect(told).toContain("If you find yourself retitling a chat because its work changed, fork it instead.")
+    expect(told).not.toMatch(/ticket|checkpoint/i)
     // Every delegator turn pays for it.
-    expect(KANNA_DELEGATOR_INSTRUCTIONS.length).toBeLessThan(1_200)
+    expect(told.length).toBeLessThan(2_200)
+  })
+
+  test("what a delegator is told covers the rest, with tools that exist", () => {
+    const told = KANNA_DELEGATOR_INSTRUCTIONS
+    expect(told).toContain("almost always hand it to another chat")
+    expect(told).toContain("has this chat as its parent")
+    expect(told).toContain("`adopt: true` on `send_message`")
+    expect(told).toContain("Several unrelated tasks in one message go to several chats.")
+    expect(told).toContain("Tell the user which chat each task went to, and link it.")
+    expect(told).toContain("Do not redo")
+    expect(told).toContain("Almost always give each automation its own chat that every run reuses: a sub-chat from `create_chat`")
+    expect(told).toContain("with `set_schedule`'s `newChat: false` and `chatId` pointed at it")
+    expect(told).toContain("`newChat: true` (also needs `delegator:`) is only for independent runs;")
+    expect(told).toContain("Schedule into this chat only if the user asks")
+    const named = [...told.matchAll(/`([a-z_]+)`/g)].map((match) => match[1]!)
+    expect(named).toEqual(expect.arrayContaining(["create_chat", "fork_chat", "send_message", "list_chats", "get_context"]))
+    for (const name of named) expect(KANNA_TOOL_NAMES as readonly string[]).toContain(name)
   })
 
   test("names only tools that exist", () => {
@@ -58,6 +92,37 @@ describe("buildKannaSystemInstructions", () => {
       if (name === "kanna" || name.startsWith("mcp__")) continue
       expect(KANNA_TOOL_NAMES).toContain(name)
     }
+  })
+})
+
+describe("Kanna tools as commands", () => {
+  const CLI = "/opt/bun /opt/kanna/bin/kanna"
+
+  test("every harness with the tools is told each one is a command too, briefly, with an example", () => {
+    const hint = buildKannaToolCliInstructions(CLI)
+    expect(hint).toContain(`Every Kanna tool is also a shell command, for scripts and loops: \`${CLI} <tool>\``)
+    expect(hint).toContain("the result as JSON on stdout")
+    expect(hint).toContain(`\`${CLI} tools list\``)
+    expect(hint).toContain(`for id in $(${CLI} list_chats --status running | jq -r '.chats[].chatId'); do ${CLI} read_chat --chatId "$id"`)
+    expect(hint.split("\n")).toHaveLength(4)
+    expect(hint.length).toBeLessThan(800)
+    for (const build of [buildKannaSystemInstructions, buildKannaSystemMessage]) {
+      expect(build(AGENT_ID, { cliCommand: CLI })).toContain(hint)
+      expect(build(AGENT_ID, { tools: false, cliCommand: CLI })).not.toContain("tools list")
+    }
+    // The command an agent is told to run is this install's.
+    expect(buildKannaSystemInstructions(AGENT_ID)).toContain(buildKannaToolCliInstructions(kannaCliCommand()))
+  })
+
+  test("a harness that reaches the tools only by shell (grok) is told so before anything names one", () => {
+    const told = buildKannaSystemInstructions(AGENT_ID, { tools: "cli", delegator: true, cliCommand: CLI })
+    const hint = told.indexOf(buildKannaToolCliInstructions(CLI))
+    expect(hint).toBeGreaterThan(0)
+    expect(told).toContain("You have no Kanna tools to call directly.")
+    expect(hint).toBeLessThan(told.indexOf(KANNA_ORCHESTRATION_INSTRUCTIONS))
+    expect(told).toContain(KANNA_DELEGATOR_INSTRUCTIONS)
+    expect(told).toContain(KANNA_VISUALIZATION_INSTRUCTIONS)
+    expect(told.split("# Kanna tools as commands")).toHaveLength(2)
   })
 })
 
@@ -161,6 +226,44 @@ test("what holds for every kind is in the description and the session instructio
   expect(instructions).toContain("kanna:themechange")
   expect(instructions).toContain("touch-action: none")
   expect(instructions).not.toContain("<select aria-label")
+  // Two to four options are a segmented control, five to eight a tabs row,
+  // more a dropdown, and both say so.
+  for (const text of [instructions, description]) {
+    expect(text).toMatch(/2 to 4 short options|Two to four short options/)
+    expect(text).toMatch(/for 5 to 8 or for whole views|Five to eight short options, or views to switch between, are a kanna-tabs row/)
+    expect(text).toContain("kanna-select")
+  }
+  // The host centres the selection; the model writes no script for the row.
+  expect(instructions).toContain("scrolls the selected tab to the centre")
+  expect(instructions).toContain("so write no script or CSS of your own for them")
+  expect(instructions).toContain("More than eight, or labels longer than about twenty characters, are a kanna-select dropdown")
+  expect(instructions).toContain('<select class="kanna-select" aria-label="State">')
+  expect(instructions).not.toContain("more than about six options")
+  // Its examples hold three, as a model copying one should.
+  const examples = [...KANNA_VISUALIZATION_CONTRACT.matchAll(/<div class="kanna-segmented"[^>]*>(.*?)<\/div>/g)]
+  expect(examples.length).toBeGreaterThanOrEqual(2)
+  for (const [, options] of examples) expect(options!.match(/<button/g)!.length).toBe(3)
+})
+
+// Told to "use the available width", agents built dashboards for a wide
+// window, and they overflowed the transcript's column.
+test("a visualization is designed for the chat column, not a wide window, in both places", () => {
+  const instructions = buildKannaSystemInstructions(AGENT_ID)
+  const description = SHOW_VISUALIZATION_TOOL.description
+  const widest = `${VISUALIZATION_DESIGN_WIDTH}px`
+  expect(VISUALIZATION_DESIGN_WIDTH).toBe(700)
+  for (const text of [instructions, description]) {
+    expect(text).toContain("never full screen")
+    expect(text).toMatch(new RegExp(`design for ${widest}`, "i"))
+    expect(text).toContain("320px")
+    expect(text).toMatch(/2 columns at most|at most two columns/)
+    expect(text).toMatch(/scrolls (sideways )?in(side)? its own box/)
+    expect(text).not.toContain("available width")
+  }
+  // First in what holds for every kind, before anything about markup.
+  expect(KANNA_VISUALIZATION_CONTRACT.indexOf(`at most about ${widest} wide`)).toBeLessThan(KANNA_VISUALIZATION_CONTRACT.indexOf("Author self-contained HTML"))
+  expect(description.indexOf("never full screen")).toBeLessThan(description.indexOf("One subject per visualization"))
+  expect(instructions).toContain("the page itself never overflows or scrolls sideways")
 })
 
 // Claude Code cuts an MCP tool's description at this length and ends it

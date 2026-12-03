@@ -117,3 +117,15 @@ describe("markdownComponents", () => {
     expect(html).not.toContain('target="_blank"')
   })
 })
+
+describe("a ticket link in an older chat", () => {
+  test("is a link to its chat, with the address as written", () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <TranscriptMarkdown text="See [#8 One live row per hand-off](/chat/deleg-9?ticket=tk_00000d)." />
+      </MemoryRouter>,
+    )
+    expect(html).toMatch(/<a[^>]*href="\/chat\/deleg-9\?ticket=tk_00000d"[^>]*>#8 One live row per hand-off<\/a>/)
+  })
+})
+
