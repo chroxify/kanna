@@ -121,6 +121,24 @@ export function parentChatIdOf(data: SidebarData, chatId: string | null): string
   return null
 }
 
+/**
+ * Whether the chat is a delegator, as the sidebar has it now. Known from app
+ * start, before the chat's own snapshot, which is what lets a delegator's
+ * page open with its list already in the pane. A boolean, so a subscriber
+ * hears about the chat becoming or ceasing to be one and nothing else.
+ */
+export function useChatIsDelegator(chatId: string | null): boolean {
+  return useSidebarStore((state) => {
+    if (!chatId) return false
+    for (const group of state.data.projectGroups) {
+      const chat = group.chats.find((candidate) => candidate.chatId === chatId)
+        ?? group.archivedChats?.find((candidate) => candidate.chatId === chatId)
+      if (chat) return Boolean(chat.delegator)
+    }
+    return false
+  })
+}
+
 export function useProjectRepoUrl(projectId: string | null): string | undefined {
   return useSidebarStore((state) => (
     projectId
@@ -160,17 +178,16 @@ export function useSidebarChatStatus(chatId: string | null): KannaStatus | null 
 }
 
 /**
- * Whether the sidebar has heard of a message in the chat. Known before the
- * chat's own snapshot arrives, like the status above; false for an unknown
- * chat.
+ * Whether the sidebar lists the chat as a new chat: no message yet, and still
+ * under the name it was made with. The same test the chat's own snapshot is
+ * put to once it arrives, so the new chat page can be up before that.
  */
-export function useSidebarChatHasMessages(chatId: string | null): boolean {
+export function useSidebarChatIsNew(chatId: string | null): boolean {
   return useSidebarStore((state) => {
     if (!chatId) return false
     for (const group of state.data.projectGroups) {
       const chat = group.chats.find((row) => row.chatId === chatId)
-        ?? (group.archivedChats ?? []).find((row) => row.chatId === chatId)
-      if (chat) return chat.lastMessageAt != null
+      if (chat) return chat.lastMessageAt == null && chat.title === "New Chat"
     }
     return false
   })

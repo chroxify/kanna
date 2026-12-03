@@ -1,11 +1,18 @@
-import { useEffect, useRef, useState } from "react"
-import { Maximize2, Shapes } from "lucide-react"
+import { useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react"
+import { Download, Maximize2, PenLine, Shapes } from "lucide-react"
+import { attachFilesToComposer } from "../../app/chatFocusPolicy"
 import { hasOpenLayer, resolveEscapePress } from "../../lib/escape-key"
+import { saveFile } from "../../lib/visualization-image"
+import { fetchVisualizationHeights, pickVisualizationHeight, recordVisualizationHeight, rememberedVisualizationHeights, rememberVisualizationHeights } from "../../lib/visualization-heights"
 import { openViewer } from "../../stores/viewerStore"
-import { ViewerSurface } from "../viewer/ViewerSurface"
+import { ViewerIconButton, ViewerSurface } from "../viewer/ViewerSurface"
+import { useOptionalAppDialog } from "../ui/app-dialog"
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip"
-import { type VisualizationArtifact, VISUALIZATION_EXPAND_BUTTON, visualizationHeight, visualizationLink, visualizationDownload } from "../../../shared/visualization"
+import { VisualizationMarkup } from "./VisualizationMarkup"
+import { VisualizationSaveDialog } from "./VisualizationSaveDialog"
+import { type VisualizationArtifact, VISUALIZATION_EXPAND_BUTTON, visualizationHeight, visualizationLink, visualizationDownload, visualizationWidthBucket } from "../../../shared/visualization"
 import { prepareVisualizationDocument, type VisualizationTheme } from "../../../shared/visualization-host"
+import { cssColorAlpha, isPngSignature } from "../../../shared/visualization-capture"
 
 /** Read actual host tokens, rather than deriving dark mode from the OS. This also
  * covers custom transcript backgrounds and theme changes while a widget is live. */
@@ -27,14 +34,52 @@ export function visualizationTheme(): VisualizationTheme {
   return { appearance: root.classList.contains("dark") ? "dark" : "light", variables }
 }
 
+/** A page is still for this long before its height is taken as the one it settled at. */
+const SETTLE_MS = 400
+/** After this long loaded, a change of height is the reader's doing (a row opened, a toggle), not the page's. */
+const SETTLED_FOR_GOOD_MS = 5000
+/** A page that has not drawn itself by now is not going to. */
+const CAPTURE_TIMEOUT_MS = 30_000
+/** Far past what the canvas limits allow a page to draw. */
+const CAPTURE_MAX_BYTES = 128 * 1024 * 1024
+
+/** The frame's page, drawn as a PNG (`shared/visualization-capture`). */
+export type VisualizationCapture = () => Promise<Blob>
+
+/**
+ * What is painted behind the frame, for the image's background: the page's
+ * own is transparent. The first opaque one up from the frame, or none, and
+ * the page falls back to its theme's `--background`.
+ */
+function backdropColor(element: Element | null): string | undefined {
+  for (let node = element?.parentElement; node; node = node.parentElement) {
+    const color = getComputedStyle(node).backgroundColor
+    if (cssColorAlpha(color) >= 1) return color
+  }
+  return undefined
+}
+
 /**
  * The saved document in its sandboxed frame, as tall as its content. Inline
  * and at full size are the same frame, same sandbox, same document; only
  * what is around it differs.
+ *
+ * The frame starts at the height the page last measured at this width, in
+ * this browser or another (`lib/visualization-heights`), and holds that box
+ * while the document loads, so nothing under it moves when the page comes
+ * in. With none measured it starts at the height the agent declared.
+ *
+ * `fill` is the full view's: the frame takes the height it is put in, and
+ * the page gets all of it (`VISUALIZATION_SHELL_FILL_CSS`). Heights are
+ * neither read nor recorded then: what a page reports there depends on the
+ * pane's height, and says nothing about the transcript's frame.
  */
-function VisualizationFrame({ artifact, onLoaded, onEscape }: {
+function VisualizationFrame({ artifact, fill = false, onLoaded, onEscape, captureRef }: {
   artifact: VisualizationArtifact
+  fill?: boolean
   onLoaded?: () => void
+  /** Set to a way to draw the page as a PNG while the frame is mounted. */
+  captureRef?: MutableRefObject<VisualizationCapture | null>
   /** Escape was pressed in the frame and the visualization had no use for it. */
   onEscape?: (repeat: boolean) => void
 }) {
@@ -42,21 +87,64 @@ function VisualizationFrame({ artifact, onLoaded, onEscape }: {
   const onEscapeRef = useRef(onEscape)
   onEscapeRef.current = onEscape
   const [document, setDocument] = useState<string>()
-  const [height, setHeight] = useState(artifact.height)
   const [failed, setFailed] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState<number>()
+  const [measured, setMeasured] = useState<number>()
+  const [known, setKnown] = useState(() => rememberedVisualizationHeights(artifact.url))
+  // What the message handler below reads: it is set up once, for the frame's life.
+  const live = useRef({ url: artifact.url, declared: artifact.height, fill, width, measured, known, loadedAt: 0, recordedBucket: 0 })
+  Object.assign(live.current, { url: artifact.url, declared: artifact.height, fill, width, measured, known })
+  const settleTimer = useRef<number | undefined>(undefined)
+  const knownFor = useRef(artifact.url)
+  const height = measured ?? (width === undefined ? null : pickVisualizationHeight(known, width)) ?? artifact.height
+
+  // Before first paint, so the box is the right height from the start.
+  useLayoutEffect(() => {
+    const element = box.current
+    if (!element) return
+    setWidth(element.clientWidth)
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(([entry]) => { if (entry) setWidth(entry.contentRect.width) })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  // Another browser may have measured this width. Asked once, and only when this one has not.
+  const widthKnown = width !== undefined
+  useEffect(() => {
+    const { width, known } = live.current
+    if (fill || width === undefined || known.some(([measuredWidth]) => measuredWidth === visualizationWidthBucket(width))) return
+    const controller = new AbortController()
+    void fetchVisualizationHeights(artifact.url, controller.signal).then((fromServer) => {
+      if (controller.signal.aborted || fromServer.length === 0) return
+      // What this browser measured itself stands; the server fills in the other widths.
+      const own = new Set(live.current.known.map(([measuredWidth]) => measuredWidth))
+      const merged = [...live.current.known, ...fromServer.filter(([measuredWidth]) => !own.has(measuredWidth))].sort((left, right) => left[0] - right[0])
+      rememberVisualizationHeights(artifact.url, merged)
+      setKnown(merged)
+    })
+    return () => controller.abort()
+  }, [artifact.url, widthKnown, fill])
+
+  useEffect(() => () => window.clearTimeout(settleTimer.current), [])
 
   useEffect(() => {
     const controller = new AbortController()
     setDocument(undefined)
     setFailed(false)
-    setHeight(artifact.height)
+    setMeasured(undefined)
+    // Another document in the same frame (its callers key by URL, so not today) starts from its own heights.
+    if (knownFor.current !== artifact.url) setKnown(rememberedVisualizationHeights(artifact.url))
+    knownFor.current = artifact.url
+    Object.assign(live.current, { loadedAt: 0, recordedBucket: 0 })
     fetch(artifact.url, { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error("Visualization unavailable")
       const [html, { visualizationFontCss }] = await Promise.all([response.text(), import("./visualization-fonts")])
-      if (!controller.signal.aborted) setDocument(prepareVisualizationDocument(html, visualizationTheme(), visualizationFontCss))
+      if (!controller.signal.aborted) setDocument(prepareVisualizationDocument(html, visualizationTheme(), visualizationFontCss, { fill }))
     }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => controller.abort()
-  }, [artifact.url, artifact.height])
+  }, [artifact.url, artifact.height, fill])
 
   useEffect(() => {
     const syncTheme = () => {
@@ -65,27 +153,66 @@ function VisualizationFrame({ artifact, onLoaded, onEscape }: {
       frame.current.style.colorScheme = theme.appearance
       frame.current.contentWindow?.postMessage({ type: "kanna:theme", theme }, "*")
     }
+    const captures = new Map<string, { resolve: (png: Blob) => void, reject: (error: Error) => void, timer: number }>()
+    let lastCapture = 0
+    const capture: VisualizationCapture = () => new Promise((resolve, reject) => {
+      const target = frame.current?.contentWindow
+      if (!target) return reject(new Error("The visualization has not loaded yet."))
+      const id = `capture-${++lastCapture}`
+      const timer = window.setTimeout(() => {
+        captures.delete(id)
+        reject(new Error("The visualization did not finish drawing."))
+      }, CAPTURE_TIMEOUT_MS)
+      captures.set(id, { resolve, reject, timer })
+      target.postMessage({ type: "kanna:capture", id, background: backdropColor(frame.current) }, "*")
+    })
+    if (captureRef) captureRef.current = capture
     const onMessage = (event: MessageEvent) => {
       if (!frame.current?.contentWindow || event.source !== frame.current.contentWindow) return
+      if (event.data?.type === "kanna:captured") {
+        const pending = captures.get(event.data.id)
+        if (!pending) return
+        captures.delete(event.data.id)
+        window.clearTimeout(pending.timer)
+        const png: unknown = event.data.png
+        if (!(png instanceof Blob) || png.size > CAPTURE_MAX_BYTES) {
+          pending.reject(new Error(typeof event.data.error === "string" ? event.data.error.slice(0, 200) : "The visualization could not be drawn."))
+          return
+        }
+        void png.slice(0, 8).arrayBuffer().then((head) => {
+          if (isPngSignature(new Uint8Array(head))) pending.resolve(new Blob([png], { type: "image/png" }))
+          else pending.reject(new Error("The visualization did not draw a PNG."))
+        }, () => pending.reject(new Error("The visualization could not be drawn.")))
+      }
       if (event.data?.type === "kanna:ready") syncTheme()
       if (event.data?.type === "kanna:escape") onEscapeRef.current?.(event.data.repeat === true)
-      if (event.data?.type === "kanna:resize") {
+      if (event.data?.type === "kanna:resize" && !live.current.fill) {
         const next = visualizationHeight(event.data.height)
-        if (next !== null) setHeight(next)
+        const state = live.current
+        // The shell opens by reporting the declared height, before the page
+        // has measured anything. Taken as a measurement, it would move a
+        // frame that started at its real height away from it and back.
+        const opening = next === state.declared && state.measured === undefined
+          && state.width !== undefined && pickVisualizationHeight(state.known, state.width) !== null
+        if (next === null || opening) return
+        setMeasured(next)
+        window.clearTimeout(settleTimer.current)
+        settleTimer.current = window.setTimeout(() => {
+          const { width, loadedAt, recordedBucket, url, known } = live.current
+          if (width === undefined || loadedAt === 0) return
+          const bucket = visualizationWidthBucket(width)
+          if (recordedBucket === bucket && performance.now() - loadedAt > SETTLED_FOR_GOOD_MS) return
+          live.current.recordedBucket = bucket
+          const recorded = recordVisualizationHeight(url, known, width, next)
+          if (recorded !== known) setKnown(recorded)
+        }, SETTLE_MS)
       }
       if (event.data?.type === "kanna:download") {
         const download = visualizationDownload(event.data.download)
-        if (download) {
-          const url = URL.createObjectURL(new Blob([download.content], { type: download.mimeType }))
-          const link = window.document.createElement("a")
-          link.href = url
-          link.download = download.filename
-          link.click()
-          setTimeout(() => URL.revokeObjectURL(url), 1000)
-        }
+        if (download) saveFile(new Blob([download.content], { type: download.mimeType }), download.filename)
       }
       if (event.data?.type === "kanna:link") {
-        const url = visualizationLink(event.data.url)
+        const url = visualizationLink(event.data.url, window.location.origin)
         if (url) window.open(url, "_blank", "noopener,noreferrer")
       }
     }
@@ -93,24 +220,38 @@ function VisualizationFrame({ artifact, onLoaded, onEscape }: {
     const observer = new MutationObserver(syncTheme)
     observer.observe(window.document.documentElement, { attributes: true, attributeFilter: ["class", "style"] })
     syncTheme()
-    return () => { window.removeEventListener("message", onMessage); observer.disconnect() }
-  }, [])
+    return () => {
+      window.removeEventListener("message", onMessage)
+      observer.disconnect()
+      if (captureRef?.current === capture) captureRef.current = null
+      for (const pending of captures.values()) {
+        window.clearTimeout(pending.timer)
+        pending.reject(new Error("The visualization was closed."))
+      }
+    }
+  }, [captureRef])
 
   if (failed) return <p role="alert" className="text-sm text-muted-foreground">This visualization could not be loaded.</p>
-  if (!document) return <p className="text-sm text-muted-foreground">Loading visualization...</p>
-  return <iframe
-    ref={frame}
-    title={artifact.title}
-    srcDoc={document}
-    sandbox="allow-scripts"
-    referrerPolicy="no-referrer"
-    className="block w-full min-w-0 border-0 bg-transparent"
-    style={{ height, colorScheme: visualizationTheme().appearance }}
-    onLoad={() => {
-      frame.current?.contentWindow?.postMessage({ type: "kanna:theme", theme: visualizationTheme() }, "*")
-      onLoaded?.()
-    }}
-  />
+  return (
+    <div ref={box} className={fill ? "h-full min-w-0" : "min-w-0"} style={fill ? undefined : { height }}>
+      {document ? (
+        <iframe
+          ref={frame}
+          title={artifact.title}
+          srcDoc={document}
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          className="block size-full min-w-0 border-0 bg-transparent"
+          style={{ colorScheme: visualizationTheme().appearance }}
+          onLoad={() => {
+            live.current.loadedAt = performance.now()
+            frame.current?.contentWindow?.postMessage({ type: "kanna:theme", theme: visualizationTheme() }, "*")
+            onLoaded?.()
+          }}
+        />
+      ) : <p className="text-sm text-muted-foreground">Loading visualization...</p>}
+    </div>
+  )
 }
 
 /**
@@ -160,16 +301,62 @@ export function VisualizationExpandButton({ onClick }: { onClick: () => void }) 
  * what was set inline (a tab, a slider) starts over here, and what is set
  * here stays here.
  *
- * The frame keeps its content's height and the card scrolls, as inline. A
- * frame stretched to the card would tell the content nothing: it is written
- * to its own height, not the viewport's.
+ * The frame fills the card's body, and the page gets the whole of it: its
+ * viewport is the pane, so a page laid out to `100vh` fills it, and one
+ * taller than the pane scrolls inside the frame, not the card.
  */
 export function VisualizationFullView({ artifact, onClose }: { artifact: VisualizationArtifact; onClose: () => void }) {
+  const capture = useRef<VisualizationCapture | null>(null)
+  // Only the app has a composer to add a marked-up image to; the export viewer has neither it nor this provider.
+  const hasComposer = useOptionalAppDialog() !== null
+  const [open, setOpen] = useState<{ kind: "save" | "markup"; image: Promise<Blob> } | null>(null)
+
+  // Drawing starts on the click, while the name is being typed, so the file
+  // is ready by the time it is confirmed. It is the page as it is now: a tab
+  // or a slider set here is in the image.
+  const start = (kind: "save" | "markup") => {
+    if (open || !capture.current) return
+    const image = capture.current()
+    image.catch(() => {})
+    setOpen({ kind, image })
+  }
+
   return (
-    <ViewerSurface label={`Visualization: ${artifact.title}`} icon={<Shapes />} title={artifact.title} onClose={onClose}>
-      <div className="p-4">
+    <ViewerSurface
+      label={`Visualization: ${artifact.title}`}
+      icon={<Shapes />}
+      title={artifact.title}
+      onClose={onClose}
+      // The frame scrolls its page; the body has nothing past it to scroll.
+      bodyClassName="overflow-hidden"
+      toolbar={(
+        <>
+          {hasComposer ? <ViewerIconButton label="Mark up and add to prompt" onClick={() => start("markup")}><PenLine /></ViewerIconButton> : null}
+          <ViewerIconButton label="Download image" onClick={() => start("save")}><Download /></ViewerIconButton>
+        </>
+      )}
+    >
+      {open?.kind === "save" ? (
+        <VisualizationSaveDialog title={artifact.title} image={open.image} onClose={() => setOpen(null)} />
+      ) : open?.kind === "markup" ? (
+        <VisualizationMarkup
+          title={artifact.title}
+          image={open.image}
+          onCancel={() => setOpen(null)}
+          onAttach={(file) => {
+            if (!attachFilesToComposer([file])) return false
+            // Back to the chat, where the image now waits in the composer for the words to go with it.
+            setOpen(null)
+            onClose()
+            return true
+          }}
+        />
+      ) : null}
+      <div className="h-full p-4">
         <VisualizationFrame
           artifact={artifact}
+          fill
+          captureRef={capture}
           // A key pressed in the frame is the frame's, and the card never
           // hears it. The frame hands Escape back when it has no use for it.
           onEscape={(repeat) => {

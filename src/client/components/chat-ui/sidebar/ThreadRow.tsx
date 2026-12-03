@@ -1,11 +1,13 @@
 import { memo, type HTMLAttributes, type ReactNode, type Ref } from "react"
 import { Archive, RotateCcw, Split } from "lucide-react"
+import { delegatorToggleTitle } from "../../../lib/delegators"
 import { getThreadDetailLabel, type ThreadDetailScope } from "../../../lib/thread-detail-label"
 import type { SidebarThread } from "../../../lib/thread-sections"
 import { cn, normalizeChatId } from "../../../lib/utils"
 import { Button } from "../../ui/button"
 import { useChatHasDraft, useChatInputStore } from "../../../stores/chatInputStore"
 import { ThreadRowContent } from "../ThreadRowContent"
+import { useChatMenuCommands } from "../chat-menu-commands"
 import { ChatRowMenu } from "./Menus"
 
 interface ThreadRowProps {
@@ -59,8 +61,8 @@ type ThreadRowBodyProps = Pick<
  * glyph / harness icon, title, and hover-revealed Fork/Archive.
  *
  * Apart from `ThreadRow` for a surface that draws the row as part of
- * something larger and puts the menu on the whole of it (a node in the graph
- * view, where the row heads a card). Two menus, one inside the other, would
+ * something larger and puts the menu on the whole of it (a chat's card in a
+ * transcript, where the row heads the card). Two menus, one inside the other, would
  * both open on a right-click.
  *
  * Whatever else it is given goes on its element, which is how the menu's
@@ -280,10 +282,14 @@ export function ThreadRowMenu({
 }) {
   const hasDraft = useChatHasDraft(thread.row.chatId)
   const clearDraft = useChatInputStore((state) => state.clearDraft)
+  const commands = useChatMenuCommands()
+  const toggleTitle = commands !== null && !archived ? delegatorToggleTitle(thread.row) : null
 
   return (
     <ChatRowMenu
       leadingItems={leadingItems}
+      delegatorToggleTitle={toggleTitle ?? undefined}
+      onToggleDelegator={toggleTitle ? () => commands!.setDelegator(thread.row.chatId, !thread.row.delegator) : undefined}
       canFork={thread.row.canFork}
       archived={archived}
       pinned={Boolean(thread.row.pinnedAt)}

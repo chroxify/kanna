@@ -8,20 +8,26 @@ import { AccountInfoMessage } from "../components/messages/AccountInfoMessage"
 import { TextMessage } from "../components/messages/TextMessage"
 import { AskUserQuestionMessage } from "../components/messages/AskUserQuestionMessage"
 import { ExitPlanModeMessage } from "../components/messages/ExitPlanModeMessage"
+import { RequestSecretsMessage } from "../components/messages/RequestSecretsMessage"
 import { TodoWriteMessage } from "../components/messages/TodoWriteMessage"
 import { ToolCallMessage } from "../components/messages/ToolCallMessage"
 import { formatPromptBoundary, promptOriginLabel, ResultMessage, TimeBoundary } from "../components/messages/ResultMessage"
-import { isChatToolCall, type ChatToolCall } from "../components/messages/ChatToolMessage"
-import { delegationsFor, noteDelegation, SourcedMessage, sourcedSections, type PromptDelegation } from "../components/messages/SourcedMessage"
+import { isChatToolCall } from "../components/messages/ChatToolMessage"
+import { SourcedMessage, sourcedSections } from "../components/messages/SourcedMessage"
 import { isScheduleToolCall } from "../components/messages/ScheduleToolMessage"
 import { stripSystemMessages } from "../../shared/message-preview"
 import { InterruptedMessage } from "../components/messages/InterruptedMessage"
 import { CompactBoundaryMessage, ContextClearedMessage } from "../components/messages/CompactBoundaryMessage"
 import { CompactSummaryMessage } from "../components/messages/CompactSummaryMessage"
+import { ForkBoundary } from "../components/messages/ForkBoundary"
+import type { ForkBoundary as ForkBoundaryPosition } from "../lib/fork-boundary"
 import { StatusMessage } from "../components/messages/StatusMessage"
 import { CollapsedToolGroup } from "../components/messages/CollapsedToolGroup"
+import { foldRuns } from "../lib/fold-runs"
+import { TurnFoldChatCard, TurnFoldHeader } from "../components/messages/TurnFoldHeader"
 import { CHAT_SELECTION_ZONE_ATTRIBUTE } from "./chatFocusPolicy"
 import { SPECIAL_TOOL_NAMES } from "./derived"
+import type { ResolvedFoldChatCardTranscriptRow, ResolvedFoldHeaderTranscriptRow } from "./turnFolds"
 
 const SPECIAL_TOOL_NAME_SET = new Set<string>(SPECIAL_TOOL_NAMES)
 
@@ -53,8 +59,10 @@ export interface ResolvedSingleTranscriptRow {
   nextPromptOrigin?: string
   /** On a prompt nobody typed that no result's boundary introduces: it draws its own. */
   showsOwnBoundary?: boolean
-  /** On a sub-chat's report: the calls in this transcript it answers, for the quote over its bubble. */
-  delegations?: PromptDelegation[]
+  /** On a fork's last copied row: the "Forked from" line goes after it. */
+  forkBoundary?: ForkBoundaryMark
+  /** On the result that closes a folded turn: its header says how long the turn took, so the rule does not. */
+  endsFold?: boolean
 }
 
 export interface ResolvedToolGroupTranscriptRow {
@@ -64,9 +72,25 @@ export interface ResolvedToolGroupTranscriptRow {
   messages: HydratedTranscriptMessage[]
   isLoading: boolean
   localPath?: string
+  /** See the single row's. */
+  forkBoundary?: ForkBoundaryMark
 }
 
-export type ResolvedTranscriptRow = ResolvedSingleTranscriptRow | ResolvedToolGroupTranscriptRow
+/** The source and time a "Forked from" line names. */
+export interface ForkBoundaryMark {
+  sourceChatId: string
+  at: number
+}
+
+function sameForkBoundary(left: ForkBoundaryMark | undefined, right: ForkBoundaryMark | undefined) {
+  return left?.sourceChatId === right?.sourceChatId && left?.at === right?.at
+}
+
+export type ResolvedTranscriptRow =
+  | ResolvedSingleTranscriptRow
+  | ResolvedToolGroupTranscriptRow
+  | ResolvedFoldHeaderTranscriptRow
+  | ResolvedFoldChatCardTranscriptRow
 
 export interface StableResolvedTranscriptRowsState {
   byId: Map<string, ResolvedTranscriptRow>
@@ -87,8 +111,6 @@ interface TranscriptMessageRenderState {
   nextPromptOrigin?: string
   /** On a prompt nobody typed that no result's boundary introduces: it draws its own. */
   showsOwnBoundary?: boolean
-  /** On a sub-chat's report: the calls in this transcript it answers, for the quote over its bubble. */
-  delegations?: PromptDelegation[]
   shouldRender: boolean
 }
 
@@ -105,20 +127,12 @@ function promptHasBody(message: Extract<HydratedTranscriptMessage, { kind: "user
 
 /**
  * What a prompt's time boundary says about who sent it. Nothing when it has a
- * bubble: the quote over the bubble names its sender (SourcedMessage), and
- * saying it on the line above as well would say it twice. A prompt with no bubble has only the
- * boundary to say it.
+ * bubble: the quote over the bubble names its sender (SourcedMessage), as a
+ * report's line names its sub-chat, and saying it on the line above as well
+ * would say it twice. A prompt with no bubble has only the boundary to say it.
  */
 function promptBoundaryOrigin(message: Extract<HydratedTranscriptMessage, { kind: "user_prompt" }>) {
   return promptHasBody(message) ? undefined : promptOriginLabel(message.source)
-}
-
-function sameDelegations(left: PromptDelegation[] | undefined, right: PromptDelegation[] | undefined) {
-  if (left === right) return true
-  if (!left || !right || left.length !== right.length) return false
-  return left.every((delegation, index) => (
-    delegation.chatId === right[index]!.chatId && sameMessage(delegation.call, right[index]!.call)
-  ))
 }
 
 function sameHandoff(left: SessionHandoff | undefined, right: SessionHandoff | undefined) {
@@ -133,7 +147,7 @@ function isCollapsibleToolCall(message: HydratedTranscriptMessage) {
   if (message.kind !== "tool") return false
   // A chat's card or a schedule's stands on its own like a chart does: folded
   // into "3 tool calls" it would hide the one thing it is there to show.
-  if (message.toolKind === "ask_user_question" || message.toolKind === "display") return false
+  if (message.toolKind === "ask_user_question" || message.toolKind === "display" || message.toolKind === "request_secrets") return false
   if (isChatToolCall(message) || isScheduleToolCall(message)) return false
   const toolName = (message as ProcessedToolCall).toolName
   return !SPECIAL_TOOL_NAME_SET.has(toolName)
@@ -153,7 +167,6 @@ function getTranscriptMessageRenderState(
     nextPromptTimestamp,
     nextPromptOrigin,
     showsOwnBoundary,
-    delegations,
   }: Omit<TranscriptMessageRenderState, "shouldRender">
 ): TranscriptMessageRenderState {
   let shouldRender = !message.hidden
@@ -206,7 +219,6 @@ function getTranscriptMessageRenderState(
     nextPromptTimestamp,
     nextPromptOrigin,
     showsOwnBoundary,
-    delegations,
     shouldRender,
   }
 }
@@ -233,20 +245,6 @@ function buildTranscriptMessageRenderStates(
     if (message.kind === "user_prompt" && !message.hidden) {
       upcomingPromptTimestamp = message.timestamp
       upcomingPromptOrigin = promptBoundaryOrigin(message)
-    }
-  }
-
-  // The call each report answers, so its quote can say what that call asked.
-  // Looked for only among the loaded messages: a call further back than the
-  // window has no card on screen to match, and the bubble names the sub-chat
-  // without one.
-  const delegations = new Array<PromptDelegation[] | undefined>(messages.length)
-  if (messages.some((message) => message.kind === "user_prompt" && message.source?.kind === "report")) {
-    const latest = new Map<string, ChatToolCall>()
-    for (let index = 0; index < messages.length; index++) {
-      const message = messages[index]!
-      if (message.kind === "user_prompt") delegations[index] = delegationsFor(latest, message.source)
-      else noteDelegation(latest, message)
     }
   }
 
@@ -345,7 +343,6 @@ function buildTranscriptMessageRenderStates(
       nextPromptTimestamp: message.kind === "result" ? nextPromptTimestamps[index] : undefined,
       nextPromptOrigin: message.kind === "result" ? nextPromptOrigins[index] : undefined,
       showsOwnBoundary: ownBoundaries[index] || undefined,
-      delegations: delegations[index],
     })
   })
 }
@@ -354,42 +351,11 @@ export function buildTranscriptRenderItems(
   messages: HydratedTranscriptMessage[],
   renderStates: TranscriptMessageRenderState[]
 ): TranscriptRenderItem[] {
-  const result: TranscriptRenderItem[] = []
-  let index = 0
-
-  while (index < messages.length) {
-    const message = messages[index]
-    const renderState = renderStates[index]
-    if (renderState?.shouldRender && isCollapsibleToolCall(message)) {
-      const group: HydratedTranscriptMessage[] = [message]
-      const startIndex = index
-      index += 1
-
-      while (index < messages.length) {
-        const nextMessage = messages[index]
-        const nextRenderState = renderStates[index]
-        if (!nextRenderState?.shouldRender) {
-          index += 1
-          continue
-        }
-        if (!isCollapsibleToolCall(nextMessage)) break
-        group.push(nextMessage)
-        index += 1
-      }
-
-      if (group.length >= 2) {
-        result.push({ type: "tool-group", messages: group, startIndex })
-      } else {
-        result.push({ type: "single", message, index: startIndex })
-      }
-      continue
-    }
-
-    result.push({ type: "single", message, index })
-    index += 1
-  }
-
-  return result
+  return foldRuns(messages, isCollapsibleToolCall, (index) => renderStates[index]?.shouldRender === true).map((run) => (
+    run.type === "group"
+      ? { type: "tool-group", messages: run.items, startIndex: run.startIndex }
+      : { type: "single", message: run.item, index: run.index }
+  ))
 }
 
 /**
@@ -455,7 +421,6 @@ function sameMessage(left: HydratedTranscriptMessage, right: HydratedTranscriptM
     case "user_prompt":
       return left.content === (right.kind === "user_prompt" ? right.content : null)
         && right.kind === "user_prompt"
-        && left.steered === right.steered
         && sameAttachmentArray(left.attachments, right.attachments)
     case "system_init":
       return right.kind === "system_init"
@@ -537,15 +502,28 @@ function isResolvedTranscriptRowUnchanged(left: ResolvedTranscriptRow, right: Re
       && left.nextPromptTimestamp === right.nextPromptTimestamp
       && left.nextPromptOrigin === right.nextPromptOrigin
       && left.showsOwnBoundary === right.showsOwnBoundary
-      && sameDelegations(left.delegations, right.delegations)
+      && left.endsFold === right.endsFold
+      && sameForkBoundary(left.forkBoundary, right.forkBoundary)
       && sameMessage(left.message, right.message)
     )
+  }
+
+  if (left.kind === "fold-chat-card" && right.kind === "fold-chat-card") {
+    return JSON.stringify(left.card) === JSON.stringify(right.card)
+  }
+
+  if (left.kind === "fold-header" && right.kind === "fold-header") {
+    return left.open === right.open
+      && left.outcome === right.outcome
+      && left.workedMs === right.workedMs
+      && left.hiddenAgentCount === right.hiddenAgentCount
   }
 
   if (left.kind === "tool-group" && right.kind === "tool-group") {
     return left.startIndex === right.startIndex
       && left.isLoading === right.isLoading
       && left.localPath === right.localPath
+      && sameForkBoundary(left.forkBoundary, right.forkBoundary)
       && left.messages.length === right.messages.length
       && left.messages.every((message, index) => sameMessage(message, right.messages[index]!))
   }
@@ -608,8 +586,8 @@ interface TranscriptSingleRowProps {
   nextPromptOrigin?: string
   /** On a prompt nobody typed that no result's boundary introduces: it draws its own. */
   showsOwnBoundary?: boolean
-  /** On a sub-chat's report: the calls in this transcript it answers, for the quote over its bubble. */
-  delegations?: PromptDelegation[]
+  forkBoundary?: ForkBoundaryMark
+  endsFold?: boolean
   onAskUserQuestionSubmit: (
     toolUseId: string,
     questions: AskUserQuestionItem[],
@@ -637,7 +615,8 @@ const TranscriptSingleRow = memo(function TranscriptSingleRow({
   nextPromptTimestamp,
   nextPromptOrigin,
   showsOwnBoundary,
-  delegations,
+  forkBoundary,
+  endsFold,
   onAskUserQuestionSubmit,
   onExitPlanModeConfirm,
 }: TranscriptSingleRowProps) {
@@ -647,8 +626,8 @@ const TranscriptSingleRow = memo(function TranscriptSingleRow({
     const bubble = !promptHasBody(message)
       ? null
       : message.source
-        ? <SourcedMessage key={message.id} content={message.content} source={message.source} attachments={message.attachments} steered={message.steered} flash={flash} delegations={delegations} />
-        : <UserMessage key={message.id} content={message.content} attachments={message.attachments} steered={message.steered} flash={flash} />
+        ? <SourcedMessage key={message.id} content={message.content} source={message.source} attachments={message.attachments} flash={flash} />
+        : <UserMessage key={message.id} content={message.content} attachments={message.attachments} flash={flash} />
     rendered = showsOwnBoundary ? (
       // 20px apart, the gap two transcript rows sit at (see the row's padding
       // in ChatTranscriptViewport), so the boundary reads as the row above.
@@ -705,6 +684,11 @@ const TranscriptSingleRow = memo(function TranscriptSingleRow({
           )
           break
         }
+        if (message.toolKind === "request_secrets") {
+          // `isLoading` is "no result yet and the chat is still working": the form is live.
+          rendered = <RequestSecretsMessage key={message.id} message={message} isWaiting={isLoading} />
+          break
+        }
         if (message.toolKind === "todo_write") {
           rendered = isLatestTodoWrite ? <TodoWriteMessage key={message.id} message={message} /> : null
           break
@@ -712,7 +696,11 @@ const TranscriptSingleRow = memo(function TranscriptSingleRow({
         rendered = <ToolCallMessage key={message.id} message={message} isLoading={isLoading} localPath={localPath} />
         break
       case "result":
-        rendered = hideResult ? null : <ResultMessage key={message.id} message={message} nextPromptTimestamp={nextPromptTimestamp} nextPromptOrigin={nextPromptOrigin} />
+        // The rule that closes the fork's last copied turn is the one that
+        // says where the copy ends: one line, not two stacked.
+        rendered = hideResult ? null
+          : forkBoundary && message.success ? <ForkBoundary sourceChatId={forkBoundary.sourceChatId} at={forkBoundary.at} />
+          : <ResultMessage key={message.id} message={message} nextPromptTimestamp={nextPromptTimestamp} nextPromptOrigin={nextPromptOrigin} endsFold={endsFold} />
         break
       case "context_window_updated":
         rendered = null
@@ -735,6 +723,11 @@ const TranscriptSingleRow = memo(function TranscriptSingleRow({
     }
   }
 
+  if (forkBoundary && !(message.kind === "result" && message.success)) {
+    const line = <ForkBoundary sourceChatId={forkBoundary.sourceChatId} at={forkBoundary.at} />
+    // 20px apart, as two rows are (see `showsOwnBoundary` above).
+    rendered = rendered ? <div className="flex flex-col gap-5">{rendered}{line}</div> : line
+  }
   if (!rendered) return null
   return (
     <div
@@ -766,7 +759,8 @@ const TranscriptSingleRow = memo(function TranscriptSingleRow({
   && prev.nextPromptTimestamp === next.nextPromptTimestamp
   && prev.nextPromptOrigin === next.nextPromptOrigin
   && prev.showsOwnBoundary === next.showsOwnBoundary
-  && sameDelegations(prev.delegations, next.delegations)
+  && prev.endsFold === next.endsFold
+  && sameForkBoundary(prev.forkBoundary, next.forkBoundary)
   && prev.onAskUserQuestionSubmit === next.onAskUserQuestionSubmit
   && prev.onExitPlanModeConfirm === next.onExitPlanModeConfirm
   && sameMessage(prev.message, next.message)
@@ -780,6 +774,7 @@ interface TranscriptToolGroupProps {
   localPath?: string
   expanded: boolean
   onExpandedChange: (groupId: string, next: boolean) => void
+  forkBoundary?: ForkBoundaryMark
 }
 
 const TranscriptToolGroup = memo(function TranscriptToolGroup({
@@ -790,8 +785,9 @@ const TranscriptToolGroup = memo(function TranscriptToolGroup({
   localPath,
   expanded,
   onExpandedChange,
+  forkBoundary,
 }: TranscriptToolGroupProps) {
-  return (
+  const group = (
     <div
       className="group relative"
       {...{ [CHAT_SELECTION_ZONE_ATTRIBUTE]: "" }}
@@ -805,8 +801,16 @@ const TranscriptToolGroup = memo(function TranscriptToolGroup({
       />
     </div>
   )
+  if (!forkBoundary) return group
+  return (
+    <div className="flex flex-col gap-5">
+      {group}
+      <ForkBoundary sourceChatId={forkBoundary.sourceChatId} at={forkBoundary.at} />
+    </div>
+  )
 }, (prev, next) => (
   prev.id === next.id
+  && sameForkBoundary(prev.forkBoundary, next.forkBoundary)
   && prev.isLoading === next.isLoading
   && prev.localPath === next.localPath
   && prev.expanded === next.expanded
@@ -821,16 +825,19 @@ export function buildResolvedTranscriptRows(
     isLoading,
     localPath,
     latestToolIds,
+    forkBoundary,
   }: {
     isLoading: boolean
     localPath?: string
     latestToolIds: Record<string, string | null>
+    /** On a fork whose copied history is loaded: where it ends. */
+    forkBoundary?: ForkBoundaryPosition | null
     /** True when the loaded window may not include the start of the transcript. */
   }
 ): ResolvedTranscriptRow[] {
   const renderStates = buildTranscriptMessageRenderStates(messages, latestToolIds)
   const renderItems = buildTranscriptRenderItems(messages, renderStates)
-  const rows: ResolvedTranscriptRow[] = []
+  const rows: Array<ResolvedSingleTranscriptRow | ResolvedToolGroupTranscriptRow> = []
 
   for (const item of renderItems) {
     if (item.type === "tool-group") {
@@ -867,11 +874,22 @@ export function buildResolvedTranscriptRows(
       nextPromptTimestamp: renderState.nextPromptTimestamp,
       nextPromptOrigin: renderState.nextPromptOrigin,
       showsOwnBoundary: renderState.showsOwnBoundary,
-      delegations: renderState.delegations,
     }
 
     if (renderState.shouldRender) {
       rows.push(row)
+    }
+  }
+
+  if (forkBoundary) {
+    // The last row drawn from the copy carries the line. The copy's own last
+    // message may draw nothing (a turn's usage), so it is the last row that
+    // starts at or before it.
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const row = rows[index]!
+      if ((row.kind === "single" ? row.index : row.startIndex) > forkBoundary.afterMessageIndex) continue
+      rows[index] = { ...row, forkBoundary: { sourceChatId: forkBoundary.sourceChatId, at: forkBoundary.at } }
+      break
     }
   }
 
@@ -890,6 +908,8 @@ interface KannaTranscriptRowProps {
   flash?: boolean
   toolGroupExpanded?: boolean
   onToolGroupExpandedChange: (groupId: string, next: boolean) => void
+  /** A fold header was clicked. Absent where nothing folds (the export viewer). */
+  onTurnFoldToggle?: (foldId: string, rowId: string) => void
   onAskUserQuestionSubmit: (
     toolUseId: string,
     questions: AskUserQuestionItem[],
@@ -903,9 +923,25 @@ export const KannaTranscriptRow = memo(function KannaTranscriptRow({
   flash,
   toolGroupExpanded,
   onToolGroupExpandedChange,
+  onTurnFoldToggle,
   onAskUserQuestionSubmit,
   onExitPlanModeConfirm,
 }: KannaTranscriptRowProps) {
+  if (row.kind === "fold-chat-card") {
+    return <TurnFoldChatCard card={row.card} />
+  }
+
+  if (row.kind === "fold-header") {
+    return (
+      <TurnFoldHeader
+        open={row.open}
+        outcome={row.outcome}
+        workedMs={row.workedMs}
+        onToggle={() => onTurnFoldToggle?.(row.foldId, row.id)}
+      />
+    )
+  }
+
   if (row.kind === "tool-group") {
     return (
       <TranscriptToolGroup
@@ -916,6 +952,7 @@ export const KannaTranscriptRow = memo(function KannaTranscriptRow({
         localPath={row.localPath}
         expanded={toolGroupExpanded ?? false}
         onExpandedChange={onToolGroupExpandedChange}
+        forkBoundary={row.forkBoundary}
       />
     )
   }
@@ -940,7 +977,8 @@ export const KannaTranscriptRow = memo(function KannaTranscriptRow({
       nextPromptTimestamp={row.nextPromptTimestamp}
       nextPromptOrigin={row.nextPromptOrigin}
       showsOwnBoundary={row.showsOwnBoundary}
-      delegations={row.delegations}
+      forkBoundary={row.forkBoundary}
+      endsFold={row.endsFold}
       onAskUserQuestionSubmit={onAskUserQuestionSubmit}
       onExitPlanModeConfirm={onExitPlanModeConfirm}
     />
@@ -951,10 +989,23 @@ export const KannaTranscriptRow = memo(function KannaTranscriptRow({
   if (prev.flash !== next.flash) return false
   if (prev.toolGroupExpanded !== next.toolGroupExpanded) return false
   if (prev.onToolGroupExpandedChange !== next.onToolGroupExpandedChange) return false
+  if (prev.onTurnFoldToggle !== next.onTurnFoldToggle) return false
   if (prev.onAskUserQuestionSubmit !== next.onAskUserQuestionSubmit) return false
   if (prev.onExitPlanModeConfirm !== next.onExitPlanModeConfirm) return false
   if (prev.row.kind !== next.row.kind) return false
   if (prev.row.id !== next.row.id) return false
+
+  if (prev.row.kind === "fold-header" && next.row.kind === "fold-header") {
+    return prev.row.open === next.row.open
+      && prev.row.outcome === next.row.outcome
+      && prev.row.workedMs === next.row.workedMs
+  }
+  if (prev.row.kind === "fold-chat-card" && next.row.kind === "fold-chat-card") {
+    return JSON.stringify(prev.row.card) === JSON.stringify(next.row.card)
+  }
+  if (prev.row.kind === "fold-header" || next.row.kind === "fold-header") return false
+  if (prev.row.kind === "fold-chat-card" || next.row.kind === "fold-chat-card") return false
+  if (!sameForkBoundary(prev.row.forkBoundary, next.row.forkBoundary)) return false
 
   if (prev.row.kind === "tool-group" && next.row.kind === "tool-group") {
     const previousRow = prev.row
@@ -983,7 +1034,7 @@ export const KannaTranscriptRow = memo(function KannaTranscriptRow({
       && prev.row.nextPromptTimestamp === next.row.nextPromptTimestamp
       && prev.row.nextPromptOrigin === next.row.nextPromptOrigin
       && prev.row.showsOwnBoundary === next.row.showsOwnBoundary
-      && sameDelegations(prev.row.delegations, next.row.delegations)
+      && prev.row.endsFold === next.row.endsFold
       && sameMessage(prev.row.message, next.row.message)
   }
 

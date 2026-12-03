@@ -20,19 +20,22 @@ import type {
   ContextWindowUsageSnapshot,
   HarnessSkill,
   ModelOptions,
-  NormalizedToolCall,
   PendingToolSnapshot,
   KannaStatus,
   QueuedChatMessage,
   SubagentActivity,
   MessageSource,
   TranscriptEntry,
+  WaitingOn,
 } from "../shared/types"
 import { normalizeToolCall } from "../shared/tools"
 import type { ClientCommand } from "../shared/protocol"
+import type { RequestSecretsToolResult } from "../shared/secrets"
 import { AsyncQueue } from "./async-queue"
 import { resolveClaudeExecutable } from "./claude-executable"
 import { KannaToolRuntime, KannaToolEventFilter, type KannaToolHost } from "./kanna-tools"
+import type { KannaToolGateway } from "./kanna-tool-gateway"
+import { SecretsService } from "./secrets"
 import type { ChatOrchestrator } from "./orchestrator"
 import { createClaudeKannaTools } from "./kanna-tool-adapters"
 import { EventStore } from "./event-store"
@@ -78,7 +81,9 @@ import {
   normalizeServerModel,
   serviceTierFromModelOptions,
 } from "./provider-catalog"
-import { resolveClaudeApiModelId } from "../shared/types"
+import type { ProviderModelCache } from "./provider-model-cache"
+import { probeClaudeModels } from "./claude-model-probe"
+import { providerHasKannaTools, resolveClaudeApiModelId } from "../shared/types"
 import { fallbackTitleFromMessage } from "./generate-title"
 import { asNumber, asRecord } from "../shared/json"
 import { buildHandoffContext, buildHandoffMessageContent, type HandoffContext } from "./handoff"
@@ -94,6 +99,11 @@ import {
   type SubagentActivityUpdate,
   type TaskStart,
 } from "./background-tasks"
+import {
+  CLAUDE_SCHEDULED_JOB_TOOLS,
+  ClaudeScheduledJobs,
+  type ClaudeScheduledJobReport,
+} from "./claude-scheduled-jobs"
 
 export type { SubagentActivityUpdate } from "./background-tasks"
 
@@ -141,12 +151,63 @@ export function claudeToolset(autoPlan: boolean): string[] {
   return autoPlan ? [...CLAUDE_BASE_TOOLSET, "EnterPlanMode"] : [...CLAUDE_BASE_TOOLSET]
 }
 
+/**
+ * Append-only: the claude_code preset stays intact, Kanna's session
+ * instructions ride on the end of it (see harness-instructions.ts).
+ *
+ * `snapshot: false` because by default the CLI records a session's system
+ * prompt on its first request and sends that record on every resume, whatever
+ * a later launch appends, until compaction. Kanna restarts a session to change
+ * what it is told (a delegator flip, the model in the attribution), and under
+ * the record the resumed session went on hearing the old text. Rendered fresh,
+ * a resume after a change misses the prompt cache once, which the change
+ * costs anyway.
+ */
+export function claudeSystemPrompt(model: string, delegator: boolean | undefined) {
+  return {
+    type: "preset" as const,
+    preset: "claude_code" as const,
+    append: buildKannaSystemInstructions(buildKannaAgentId("claude", model), { delegator }),
+    snapshot: false,
+  }
+}
+
+/**
+ * The launch options that decide which MCP servers a Claude session loads.
+ * With pre-configured servers off, `strictMcpConfig` (`--strict-mcp-config`)
+ * drops the ones in `~/.claude.json`, `.mcp.json`, plugins and agent
+ * frontmatter, and keeps only the SDK `mcpServers` Kanna passes, so its own
+ * tools stay. claude.ai connectors are fetched apart from that config: the
+ * CLI skips them for the `disableClaudeAiConnectors` setting or for
+ * `ENABLE_CLAUDEAI_MCP_SERVERS=false`, and both are set.
+ */
+export function claudeLaunchOptions(args: {
+  serviceTier?: "fast"
+  disablePreconfiguredMcp?: boolean
+  env: NodeJS.ProcessEnv
+}): { settings: Record<string, boolean>; env: NodeJS.ProcessEnv; strictMcpConfig?: boolean } {
+  const { CLAUDECODE: _, ...env } = args.env
+  // fastMode must go through the flag-settings layer: the CLI only allows
+  // fast mode in Agent SDK sessions when flagSettings.fastMode is true,
+  // and an explicit false keeps a user-level settings.json from silently
+  // enabling it while the UI shows "Standard".
+  const settings = { enableWorkflows: true, fastMode: args.serviceTier === "fast" }
+  if (!args.disablePreconfiguredMcp) return { settings, env }
+  return {
+    settings: { ...settings, disableClaudeAiConnectors: true },
+    env: { ...env, ENABLE_CLAUDEAI_MCP_SERVERS: "false" },
+    strictMcpConfig: true,
+  }
+}
+
 interface PendingToolRequest {
   toolUseId: string
-  tool: NormalizedToolCall & { toolKind: "ask_user_question" | "exit_plan_mode" }
+  tool: HarnessToolRequest["tool"]
   resolve: (result: unknown) => void
   resultOwner?: "tool"
   validateResult?: (result: unknown) => void
+  /** A `secrets.submit` is storing values for it; a second one waits its turn by being refused. */
+  submitting?: boolean
 }
 
 function normalizePreviewText(text: string) {
@@ -165,6 +226,11 @@ function getToolRequestPreview(tool: PendingToolRequest["tool"]) {
     if (questions.length > 0) return questions.join(" ")
   }
 
+  if (tool.toolKind === "request_secrets") {
+    const reason = normalizePreviewText(tool.input.reason)
+    if (reason) return reason
+  }
+
   if (tool.toolKind === "exit_plan_mode") {
     const summary = normalizePreviewText(tool.input.summary ?? "")
     if (summary) return summary
@@ -181,11 +247,15 @@ interface ActiveTurn {
   provider: AgentProvider
   turn: HarnessTurn
   claudePromptSeq?: number
+  /** The Claude session this turn runs in (`ClaudeSessionState.id`). See `runClaudeSession`'s cleanup. */
+  claudeSessionId?: string
   model: string
   effort?: string
   serviceTier?: "fast"
   planMode: boolean
   autoPlan: boolean
+  /** Its agent was told the chat is a delegator. See `turnDelegator`. */
+  delegator: boolean
   status: KannaStatus
   pendingTool: PendingToolRequest | null
   postToolFollowUp: { content: string; planMode: boolean } | null
@@ -233,7 +303,17 @@ interface ClaudeSessionState {
   serviceTier?: "fast"
   planMode: boolean
   autoPlan: boolean
+  /** Baked into the system-prompt append, like `promptAgentId`. */
+  delegator: boolean
+  /** Fixed at `query()` time like the toolset: which MCP servers the process loaded. */
+  disablePreconfiguredMcp: boolean
   sessionToken: string | null
+  /** Crons and wakeups the CLI holds in memory for the model. Absent on test doubles. */
+  scheduledJobs?: ClaudeScheduledJobs
+  /** Closed by `closeIdleSession`; its stream's end is not the chat settling. */
+  idleClosed?: boolean
+  /** Called once this session's stream has ended and its cleanup is done. */
+  onStreamEnd?: () => void
   accountInfoLoaded: boolean
   nextPromptSeq: number
   /** Prompts sent and not yet answered, oldest first. */
@@ -258,14 +338,23 @@ interface ClaudeSessionState {
   cancelledPromptSeqs: Set<number>
 }
 
-interface AgentCoordinatorArgs {
+/** A Claude model-list read: a list arrived, the last one was recent enough to skip, or none came. */
+export type ClaudeModelProbeOutcome = "read" | "fresh" | "failed"
+
+export interface AgentCoordinatorArgs {
   store: EventStore
+  /** Where `request_secrets` answers are stored. Defaults to this machine's keychain under the store's data dir. */
+  secrets?: SecretsService
   onStateChange: (chatId?: string, options?: { immediate?: boolean }) => void
   analytics?: AnalyticsReporter
   codexManager?: CodexAppServerManager
   cursorManager?: CursorCliManager
   grokManager?: GrokCliManager
   piManager?: PiAgentManager
+  /** Keeps each harness's last model list for the next boot. None in tests. */
+  modelCache?: ProviderModelCache
+  /** Reads Claude Code's model list without a turn. Defaults to the real prompt-less probe. */
+  probeClaudeModels?: (cwd: string) => Promise<ClaudeSdkModelInfo[]>
   resolvePiConnection?: () => Promise<import("./pi-agent").PiConnection | null>
   generateTitle?: (messageContent: string, cwd: string) => Promise<GenerateChatTitleResult>
   startClaudeSession?: (args: {
@@ -275,13 +364,29 @@ interface AgentCoordinatorArgs {
     serviceTier?: "fast"
     planMode: boolean
     autoPlan: boolean
+    delegator?: boolean
+    disablePreconfiguredMcp?: boolean
     sessionToken: string | null
     forkSession: boolean
+    resumeSessionAt?: string
     customTools?: KannaToolHost
+    env?: Record<string, string>
     onToolRequest: (request: HarnessToolRequest) => Promise<unknown>
     onRateLimitEvent?: (info: ClaudeRateLimitInfoRaw) => void
     onSubagentActivity?: (update: SubagentActivityUpdate) => void
+    onScheduledJob?: (report: ClaudeScheduledJobReport) => void
   }) => Promise<ClaudeSessionHandle>
+  /**
+   * App settings' "Disable pre-configured MCP servers"
+   * (`AppSettingsSnapshot.disablePreconfiguredMcp`). Read when a turn starts,
+   * so a running turn keeps the servers it started with. Off when absent.
+   */
+  disablePreconfiguredMcp?: () => boolean
+  /**
+   * Serves each chat's Kanna tools to `kanna <tool>` in its agent's shell.
+   * Without it (tests), harnesses get no tool credential in their environment.
+   */
+  toolGateway?: KannaToolGateway
   /**
    * Probe whether a provider's native session artifact still exists on disk.
    * Injectable so tests can force a "missing" session without touching the
@@ -304,6 +409,27 @@ function tracksSubagentsFromTranscript(provider: AgentProvider) {
 
 function isClaudeSteerLoggingEnabled() {
   return process.env.KANNA_LOG_CLAUDE_STEER === "1"
+}
+
+/** How long a new turn waits for an idle-closed `claude` to exit before resuming anyway. */
+const IDLE_CLOSE_WAIT_MS = 5_000
+/** How long a settled chat's agent process stays up with nothing to do: T3 Code's value, for parity. */
+export const IDLE_SESSION_TIMEOUT_MS = 30 * 60_000
+/**
+ * How long background work (a shell, a subagent) may hold an idle process
+ * with nothing heard from the provider. Work that keeps reporting is never cut
+ * off, but a shell that hangs would otherwise keep a few hundred MB alive for
+ * good. T3 Code's value. Scheduled jobs are exempt: the model asked to be
+ * woken then, however far off it is.
+ */
+export const MAX_IDLE_BACKGROUND_WAIT_MS = 4 * 60 * 60_000
+/** Longest single wait on a scheduled job, well under setTimeout's 24.8-day ceiling. */
+const MAX_SCHEDULED_JOB_WAIT_MS = 24 * 60 * 60_000
+
+function logIdleClose(stage: "closed" | "skipped" | "deferred" | "wait-expired", details: Record<string, unknown>) {
+  const line = `[kanna/idle-close] ${JSON.stringify({ stage, ...details })}`
+  if (stage === "wait-expired") console.warn(line)
+  else console.log(line)
 }
 
 function logClaudeSteer(stage: string, details?: Record<string, unknown>) {
@@ -344,6 +470,8 @@ interface StartTurnArgs {
   steered?: boolean
   /** Who sent the prompt, when not the user. Stamped on the transcript entry. */
   source?: MessageSource
+  /** When a queued message was sent. Absent for one that starts as it is sent. */
+  sentAt?: number
 }
 
 interface SendMessageOptions {
@@ -454,7 +582,7 @@ export function formatQuestionAnswersFollowUp(questions: AskUserQuestionItem[], 
 }
 
 function discardedToolResult(
-  tool: NormalizedToolCall & { toolKind: "ask_user_question" | "exit_plan_mode" }
+  tool: HarnessToolRequest["tool"]
 ) {
   if (tool.toolKind === "ask_user_question") {
     return {
@@ -850,10 +978,16 @@ async function* createClaudeHarnessStream(
  * the same id, with its tool call. The hook also fires for every agent a
  * workflow runs, which belong on the workflow's card, not as rows of their own.
  *
+ * The same two report the model's scheduled jobs (claude-scheduled-jobs.ts):
+ * `PostToolUse`, which fires only for a call that succeeded, for each
+ * `CronCreate` / `CronDelete` / `ScheduleWakeup`, and `Stop`'s
+ * `session_crons`, the CLI's own list of them.
+ *
  * Every hook returns `{}`: these observe, they never block or steer the model.
  */
-function subagentHooks(
-  onActivity: (update: SubagentActivityUpdate) => void
+export function subagentHooks(
+  onActivity: (update: SubagentActivityUpdate) => void,
+  onScheduledJob?: (report: ClaudeScheduledJobReport) => void
 ): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
   const one = (hook: HookCallback): HookCallbackMatcher[] => [{ hooks: [hook] }]
 
@@ -877,8 +1011,31 @@ function subagentHooks(
     Stop: one(async (input) => {
       if (input.hook_event_name !== "Stop") return {}
       sweep(input)
+      // Absent from CLIs older than the field: keep what PostToolUse gave.
+      if (Array.isArray(input.session_crons)) {
+        onScheduledJob?.({
+          kind: "sessionCrons",
+          crons: input.session_crons.map((cron) => ({ id: cron.id, schedule: cron.schedule, recurring: cron.recurring })),
+        })
+      }
       return {}
     }),
+    ...(onScheduledJob ? {
+      PostToolUse: [{
+        matcher: `^(${CLAUDE_SCHEDULED_JOB_TOOLS.join("|")})$`,
+        hooks: [async (input) => {
+          if (input.hook_event_name !== "PostToolUse") return {}
+          onScheduledJob({
+            kind: "toolSucceeded",
+            toolName: input.tool_name,
+            toolUseId: input.tool_use_id,
+            input: input.tool_input,
+            response: input.tool_response,
+          })
+          return {}
+        }],
+      }],
+    } : {}),
   }
 }
 
@@ -889,9 +1046,21 @@ async function startClaudeSession(args: {
   serviceTier?: "fast"
   planMode: boolean
   autoPlan: boolean
+  /** The chat is a delegator, which its system prompt says. See `ChatRecord.delegator`. */
+  delegator?: boolean
+  /** Load only Kanna's MCP server (`AppSettingsSnapshot.disablePreconfiguredMcp`). */
+  disablePreconfiguredMcp?: boolean
   sessionToken: string | null
   forkSession: boolean
+  /**
+   * With `forkSession`: the source session's last message the fork keeps
+   * (`ChatRecord.pendingForkAt`). Without it the SDK copies the whole session
+   * as it is now, turns the source ran since the fork was made included.
+   */
+  resumeSessionAt?: string
   customTools?: KannaToolHost
+  /** Added to the CLI's environment, for its shell: the chat's `kanna <tool>` credential (kanna-tool-gateway.ts). */
+  env?: Record<string, string>
   onToolRequest: (request: HarnessToolRequest) => Promise<unknown>
   onRateLimitEvent?: (info: ClaudeRateLimitInfoRaw) => void
   /**
@@ -900,6 +1069,8 @@ async function startClaudeSession(args: {
    * (background-tasks.ts) and SDK hooks (`subagentHooks`).
    */
   onSubagentActivity?: (update: SubagentActivityUpdate) => void
+  /** A cron or wakeup made or removed, or the CLI's list of them at a Stop. */
+  onScheduledJob?: (report: ClaudeScheduledJobReport) => void
 }): Promise<ClaudeSessionHandle> {
   const canUseTool: CanUseTool = async (toolName, input, options) => {
     if (toolName !== "AskUserQuestion" && toolName !== "ExitPlanMode") {
@@ -970,33 +1141,27 @@ async function startClaudeSession(args: {
       effort: args.effort as "low" | "medium" | "high" | "max" | undefined,
       resume: args.sessionToken ?? undefined,
       forkSession: args.forkSession,
+      ...(args.forkSession && args.resumeSessionAt ? { resumeSessionAt: args.resumeSessionAt } : {}),
       permissionMode: args.planMode ? "plan" : "acceptEdits",
       canUseTool,
       ...(args.customTools ? {
         mcpServers: { kanna: createClaudeKannaTools(args.customTools) },
       } : {}),
       tools: claudeToolset(args.autoPlan),
-      ...(args.onSubagentActivity ? { hooks: subagentHooks(args.onSubagentActivity) } : {}),
+      ...(args.onSubagentActivity ? { hooks: subagentHooks(args.onSubagentActivity, args.onScheduledJob) } : {}),
       // By default the SDK forwards only a subagent's tool calls. Its text
       // (what it is doing, and its final report) completes the nested view
       // under the Agent row; the normalizer stamps it with parent_tool_use_id
       // like the rest.
       forwardSubagentText: true,
       settingSources: ["user", "project", "local"],
-      // Append-only: the claude_code preset stays intact, Kanna's session
-      // instructions ride on the end of it (see harness-instructions.ts).
-      systemPrompt: {
-        type: "preset",
-        preset: "claude_code",
-        append: buildKannaSystemInstructions(buildKannaAgentId("claude", args.model)),
-      },
-      // fastMode must go through the flag-settings layer: the CLI only allows
-      // fast mode in Agent SDK sessions when flagSettings.fastMode is true,
-      // and an explicit false keeps a user-level settings.json from silently
-      // enabling it while the UI shows "Standard".
-      settings: { enableWorkflows: true, fastMode: args.serviceTier === "fast" },
+      systemPrompt: claudeSystemPrompt(args.model, args.delegator),
+      ...claudeLaunchOptions({
+        serviceTier: args.serviceTier,
+        disablePreconfiguredMcp: args.disablePreconfiguredMcp,
+        env: { ...process.env, ...args.env },
+      }),
       pathToClaudeCodeExecutable: claudeExecutable.path,
-      env: (() => { const { CLAUDECODE: _, ...env } = process.env; return env })(),
     },
   })
 
@@ -1091,11 +1256,19 @@ export class AgentCoordinator {
   private readonly generateTitle: (messageContent: string, cwd: string) => Promise<GenerateChatTitleResult>
   private readonly startClaudeSessionFn: NonNullable<AgentCoordinatorArgs["startClaudeSession"]>
   private readonly checkSessionArtifactFn: NonNullable<AgentCoordinatorArgs["checkSessionArtifact"]>
+  private readonly disablePreconfiguredMcp: () => boolean
+  private readonly toolGateway: KannaToolGateway | null
+  private secretsService: SecretsService | null
   private reportBackgroundError: ((message: string) => void) | null = null
   private onClaudeRateLimit: ((info: ClaudeRateLimitInfoRaw) => void) | null = null
+  private readonly modelCache: ProviderModelCache | null
   private cursorModelCatalogApplied = false
   private grokModelCatalogApplied = false
   private codexModelCatalogRefresh: Promise<void> | null = null
+  private claudeModelCatalogProbe: Promise<ClaudeModelProbeOutcome> | null = null
+  /** When a Claude model list last arrived, from a probe or a chat's session. */
+  private claudeModelsReadAt = 0
+  private readonly probeClaudeModelsFn: (cwd: string) => Promise<ClaudeSdkModelInfo[]>
   readonly activeTurns = new Map<string, ActiveTurn>()
   readonly drainingStreams = new Map<string, { turn: HarnessTurn }>()
   /**
@@ -1125,6 +1298,19 @@ export class AgentCoordinator {
    * those, and a chat read as idle inside one would be reported finished.
    */
   private readonly startingTurns = new Map<string, number>()
+  /** Per chat: the timer that closes its agent process once it has sat idle. */
+  private readonly idleCloseTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /**
+   * Per chat: an idle close whose Claude stream has not ended yet. A turn that
+   * arrives meanwhile waits on it, so the resumed process never overlaps the
+   * one that is exiting.
+   */
+  private readonly idleClosing = new Map<string, Promise<void>>()
+  /**
+   * Per chat: when an idle check first found background work holding the
+   * process, with nothing heard from the provider since (T3's `pinnedSinceMs`).
+   */
+  private readonly idleWaitingSince = new Map<string, number>()
   private shuttingDown = false
   /**
    * Chats, schedules and the links between them. Set after construction,
@@ -1147,13 +1333,25 @@ export class AgentCoordinator {
     this.codexManager = args.codexManager ?? new CodexAppServerManager()
     // Optional: test stand-ins for the manager predate it.
     this.codexManager.setTaskActivityListener?.((chatId, update) => this.applySubagentActivity(chatId, update))
+    this.codexManager.setProviderActivityListener?.((chatId) => this.touchIdleClose(chatId))
     this.cursorManager = args.cursorManager ?? new CursorCliManager()
     this.grokManager = args.grokManager ?? new GrokCliManager()
     this.piManager = args.piManager ?? new PiAgentManager()
+    this.modelCache = args.modelCache ?? null
     this.resolvePiConnection = args.resolvePiConnection ?? resolvePiConnection
     this.generateTitle = args.generateTitle ?? generateTitleForChatDetailed
     this.startClaudeSessionFn = args.startClaudeSession ?? startClaudeSession
+    this.probeClaudeModelsFn = args.probeClaudeModels ?? probeClaudeModels
     this.checkSessionArtifactFn = args.checkSessionArtifact ?? checkSessionArtifact
+    this.disablePreconfiguredMcp = args.disablePreconfiguredMcp ?? (() => false)
+    this.toolGateway = args.toolGateway ?? null
+    this.secretsService = args.secrets ?? null
+  }
+
+  /** Made on first use, so a coordinator that never sees a secret never touches a keychain. */
+  get secrets(): SecretsService {
+    this.secretsService ??= new SecretsService({ dataDir: this.store.dataDir })
+    return this.secretsService
   }
 
   setBackgroundErrorReporter(report: ((message: string) => void) | null) {
@@ -1211,6 +1409,7 @@ export class AgentCoordinator {
     try {
       const models = await this.grokManager.listModels()
       this.grokModelCatalogApplied = true
+      void this.modelCache?.record("grok", models)
       if (applyGrokModels(models)) {
         this.emitStateChange(undefined, { immediate: true })
       }
@@ -1234,6 +1433,8 @@ export class AgentCoordinator {
   }
 
   dispose() {
+    for (const timer of this.idleCloseTimers.values()) clearTimeout(timer)
+    this.idleCloseTimers.clear()
     for (const session of this.claudeSessions.values()) session.session.close()
     this.claudeSessions.clear()
     for (const stream of this.drainingStreams.values()) stream.turn.close()
@@ -1280,6 +1481,25 @@ export class AgentCoordinator {
     return statuses
   }
 
+  /**
+   * What a chat that reads `waiting_on_subagent` is waiting on, by the two
+   * checks `getChatStatuses` makes. Meaningful only for such a chat.
+   *
+   * An agent running inside a workflow that is itself running is that
+   * workflow's, and is not counted beside it: the Tasks widget gives it no
+   * row of its own either.
+   */
+  getWaitingOn(chatId: string): WaitingOn {
+    const byId = this.subagents.get(chatId)
+    let agents = 0
+    for (const activity of byId?.values() ?? []) {
+      if (activity.status !== "running" || !isDelegatedTask(activity.type)) continue
+      if (activity.workflowId && byId?.get(activity.workflowId)?.status === "running") continue
+      agents += 1
+    }
+    return { chats: this.orchestration?.countSubchatsHolding(chatId) ?? 0, agents }
+  }
+
   getPendingTool(chatId: string): PendingToolSnapshot | null {
     const pending = this.activeTurns.get(chatId)?.pendingTool
     if (!pending) return null
@@ -1307,6 +1527,15 @@ export class AgentCoordinator {
   /** A turn is running or about to. See `startingTurns`. */
   isBusy(chatId: string) {
     return this.activeTurns.has(chatId) || this.startingTurns.has(chatId)
+  }
+
+  /**
+   * Whether the chat's running turn was told it is a delegator, or undefined
+   * with no turn running. A flip reaches the agent on its next turn, so a turn
+   * running across one is held to what it was told, not to the new flag.
+   */
+  turnDelegator(chatId: string): boolean | undefined {
+    return this.activeTurns.get(chatId)?.delegator
   }
 
   /** A turn gave its result and its stream is still open. */
@@ -1349,6 +1578,8 @@ export class AgentCoordinator {
   }
 
   private markStarting(chatId: string) {
+    this.cancelIdleClose(chatId)
+    this.idleWaitingSince.delete(chatId)
     this.startingTurns.set(chatId, (this.startingTurns.get(chatId) ?? 0) + 1)
   }
 
@@ -1360,7 +1591,175 @@ export class AgentCoordinator {
 
   private notifySettled(chatId: string) {
     if (this.shuttingDown || this.isBusy(chatId)) return
+    this.scheduleIdleClose(chatId)
     this.onChatSettled?.(chatId)
+  }
+
+  // ── Idle sessions ──────────────────────────────────────────────────────
+  //
+  // A chat's agent process (Claude's `claude`, Codex's `codex app-server`)
+  // outlives its turn so the next message skips the startup. Each holds a few
+  // hundred MB, so one left idle is closed after IDLE_SESSION_TIMEOUT_MS. The
+  // next turn resumes it by `sessionToken`, the same way every chat comes
+  // back after Kanna restarts. Cursor and Grok spawn a process per turn and
+  // Pi runs in this process, so they have nothing to close.
+  //
+  // This follows T3 Code's ProviderSessionManager: the timer starts when a
+  // turn ends and restarts on every provider event; when it fires, the
+  // provider is asked whether background work is still running in the
+  // process, and if so the check comes round again after another timeout,
+  // until the provider has been silent for MAX_IDLE_BACKGROUND_WAIT_MS.
+  // Unlike T3, a Claude process holding a scheduled job is never closed for
+  // being idle.
+
+  /** Whether the chat has an agent process this can close. */
+  private hasIdleClosableSession(chatId: string) {
+    return this.claudeSessions.has(chatId) || (this.codexManager.getSessionPids().has(chatId) ?? false)
+  }
+
+  /**
+   * (Re)starts the chat's idle timer. Called whenever the chat settles and on
+   * provider activity after that; a turn starting cancels it.
+   */
+  private scheduleIdleClose(chatId: string, delayMs = IDLE_SESSION_TIMEOUT_MS, then: "check" | "restart" = "check") {
+    this.cancelIdleClose(chatId)
+    if (this.shuttingDown || !this.hasIdleClosableSession(chatId)) return
+    const timer = setTimeout(() => {
+      if (this.idleCloseTimers.get(chatId) !== timer) return
+      this.idleCloseTimers.delete(chatId)
+      if (then === "restart") this.scheduleIdleClose(chatId)
+      else void this.closeIdleSession(chatId, "idle")
+    }, delayMs)
+    timer.unref?.()
+    this.idleCloseTimers.set(chatId, timer)
+  }
+
+  private cancelIdleClose(chatId: string) {
+    const timer = this.idleCloseTimers.get(chatId)
+    if (!timer) return
+    clearTimeout(timer)
+    this.idleCloseTimers.delete(chatId)
+  }
+
+  /**
+   * The provider said something about a settled chat: its idle wait starts
+   * over, and so does the time its background work has been silent.
+   */
+  private touchIdleClose(chatId: string) {
+    this.idleWaitingSince.delete(chatId)
+    if (this.idleCloseTimers.has(chatId)) this.scheduleIdleClose(chatId)
+  }
+
+  /** A turn is using the process: running, about to, or still answering a prompt. */
+  private idleCloseBusy(chatId: string): string | null {
+    if (this.isBusy(chatId)) return "turn running"
+    if (this.drainingStreams.has(chatId)) return "stream draining"
+    if (this.claudeSessions.get(chatId)?.pendingPrompts.length) return "prompts pending"
+    return null
+  }
+
+  /**
+   * Work still running in the chat's process, which closing it would kill:
+   * T3's `hasPendingBackgroundWork`, asked of the provider. For Claude that
+   * is the task log the CLI keeps us told of (subagents, workflows, and the
+   * shells and monitors left running); Codex answers from its own manager.
+   */
+  private pendingBackgroundWork(chatId: string): string | null {
+    const claude = this.claudeSessions.get(chatId)
+    if (claude) {
+      for (const activity of this.subagents.get(chatId)?.values() ?? []) {
+        if (activity.status === "running") return `${activity.type} running`
+      }
+      if (this.foregroundTasks.get(chatId)?.size) return "shell running"
+    }
+    if (this.codexManager.getSessionPids().has(chatId) && this.codexManager.hasPendingBackgroundWork?.(chatId)) {
+      return "codex work running"
+    }
+    return null
+  }
+
+  /**
+   * Closes the chat's agent process if nothing needs it.
+   *
+   * `idle` is the timer. A turn still using the process, or a scheduled job
+   * still pending, keeps it for as long as that lasts; background work keeps
+   * it until the provider has been silent for MAX_IDLE_BACKGROUND_WAIT_MS.
+   *
+   * `archived` and `done` close at once, as T3's archive and settle do, even
+   * with background work running; only a turn or a scheduled job stops them,
+   * and they do not retry.
+   */
+  async closeIdleSession(chatId: string, reason: "idle" | "archived" | "done") {
+    this.cancelIdleClose(chatId)
+    if (this.shuttingDown || !this.hasIdleClosableSession(chatId)) return false
+    const busy = this.idleCloseBusy(chatId)
+    if (busy) {
+      // The turn's end restarts the timer; this check is for one that ends
+      // without the chat settling.
+      if (reason === "idle") this.scheduleIdleClose(chatId)
+      else logIdleClose("skipped", { chatId, reason, blocker: busy })
+      return false
+    }
+
+    const now = Date.now()
+    const claude = this.claudeSessions.get(chatId)
+    const jobsHeldUntil = claude?.scheduledJobs?.heldUntil(now) ?? null
+    if (jobsHeldUntil !== null) {
+      if (reason === "idle") {
+        // Checked again when the next job is due to end; once none is left
+        // the idle timeout counts from then.
+        this.scheduleIdleClose(chatId, Math.min(jobsHeldUntil - now, MAX_SCHEDULED_JOB_WAIT_MS), "restart")
+        logIdleClose("deferred", { chatId, blocker: "scheduled job", jobs: claude?.scheduledJobs?.size, checkAt: new Date(Math.min(jobsHeldUntil, now + MAX_SCHEDULED_JOB_WAIT_MS)).toISOString() })
+      } else {
+        logIdleClose("skipped", { chatId, reason, blocker: "scheduled job" })
+      }
+      return false
+    }
+
+    if (reason === "idle") {
+      const work = this.pendingBackgroundWork(chatId)
+      if (work) {
+        const since = this.idleWaitingSince.get(chatId) ?? now
+        if (now - since < MAX_IDLE_BACKGROUND_WAIT_MS) {
+          this.idleWaitingSince.set(chatId, since)
+          this.scheduleIdleClose(chatId)
+          logIdleClose("deferred", { chatId, blocker: work, waitedMs: now - since })
+          return false
+        }
+        logIdleClose("wait-expired", { chatId, blocker: work, waitedMs: now - since })
+      }
+    }
+    this.idleWaitingSince.delete(chatId)
+
+    if (claude) {
+      // Out of the map before close(), so a turn arriving now starts a fresh
+      // session instead of reusing this one; it waits on `idleClosing` first.
+      this.claudeSessions.delete(chatId)
+      claude.idleClosed = true
+      const ended = new Promise<void>((resolve) => {
+        claude.onStreamEnd = resolve
+      })
+      const tracked = ended.finally(() => {
+        if (this.idleClosing.get(chatId) === tracked) this.idleClosing.delete(chatId)
+      })
+      this.idleClosing.set(chatId, tracked)
+      claude.session.close()
+      logIdleClose("closed", { chatId, provider: "claude", reason, sessionToken: claude.sessionToken })
+    }
+    const codexPid = this.codexManager.getSessionPids().get(chatId)
+    if (codexPid !== undefined) {
+      this.codexManager.stopSession(chatId)
+      logIdleClose("closed", { chatId, provider: "codex", reason, pid: codexPid })
+    }
+    this.emitStateChange(chatId)
+    return true
+  }
+
+  /** A turn about to start a Claude session waits out an idle close still exiting. */
+  private async awaitIdleClosing(chatId: string) {
+    const closing = this.idleClosing.get(chatId)
+    if (!closing) return
+    await Promise.race([closing, new Promise<void>((resolve) => setTimeout(resolve, IDLE_CLOSE_WAIT_MS).unref?.())])
   }
 
   /**
@@ -1568,16 +1967,95 @@ export class AgentCoordinator {
 
   private refreshClaudeModelCatalog(session: ClaudeSessionHandle) {
     if (!session.supportedModels) return
-    void session.supportedModels()
-      .then((models) => {
-        if (applyClaudeSdkModels(models)) {
-          this.emitStateChange(undefined, { immediate: true })
-        }
-      })
-      .catch((error) => {
-        const message = error instanceof Error ? error.message : String(error)
-        this.reportBackgroundError?.(`[claude-models] failed to refresh Claude model catalog: ${message}`)
-      })
+    void this.applyClaudeModelsFrom(session).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error)
+      this.reportBackgroundError?.(`[claude-models] failed to refresh Claude model catalog: ${message}`)
+    })
+  }
+
+  private async applyClaudeModelsFrom(session: ClaudeSessionHandle): Promise<boolean> {
+    const models = await session.supportedModels?.()
+    return models ? await this.applyClaudeModels(models) : false
+  }
+
+  /** False for an empty list: nothing was learned, so the caller counts it a failure. */
+  private async applyClaudeModels(models: ClaudeSdkModelInfo[]): Promise<boolean> {
+    if (models.length === 0) return false
+    this.claudeModelsReadAt = Date.now()
+    if (applyClaudeSdkModels(models)) {
+      this.emitStateChange(undefined, { immediate: true })
+    }
+    await this.modelCache?.record("claude", models)
+    return true
+  }
+
+  /**
+   * Read the account's Claude model list without a turn — the Claude analog
+   * of the Codex/Cursor/Grok startup probes. Otherwise the list only arrives
+   * with a chat's first session, and the picker shows the static catalog
+   * until someone sends a message. A live session answers when there is one;
+   * otherwise a prompt-less probe (claude-model-probe.ts) does, at no token
+   * cost. Failure (not installed, signed out, outdated) keeps the cached or
+   * static list. Concurrent callers share one probe.
+   *
+   * `ifOlderThanMs` skips the probe when a list arrived more recently, so the
+   * periodic refresh costs nothing while chats keep the list fresh.
+   */
+  probeClaudeModelCatalog(options?: { ifOlderThanMs?: number }): Promise<ClaudeModelProbeOutcome> {
+    if (this.claudeModelCatalogProbe) return this.claudeModelCatalogProbe
+    if (options?.ifOlderThanMs !== undefined && Date.now() - this.claudeModelsReadAt < options.ifOlderThanMs) {
+      return Promise.resolve("fresh")
+    }
+    this.claudeModelCatalogProbe = (async (): Promise<ClaudeModelProbeOutcome> => {
+      const live = [...this.claudeSessions.values()].find((state) => state.session.supportedModels)
+      try {
+        const read = live
+          ? await this.applyClaudeModelsFrom(live.session)
+          : await this.applyClaudeModels(await this.probeClaudeModelsFn(this.store.dataDir))
+        return read ? "read" : "failed"
+      } catch {
+        // Keep the cached or static list; the refresh loop retries.
+        return "failed"
+      } finally {
+        this.claudeModelCatalogProbe = null
+      }
+    })()
+    return this.claudeModelCatalogProbe
+  }
+
+  /**
+   * Keep the Claude list current while Kanna runs, as T3 Code re-checks its
+   * providers (every 5 minutes, again 30 seconds after a failed check):
+   * Claude Code updates itself and accounts gain models in the meantime. The
+   * first probe runs now. A tick finds the list fresh when a chat's session
+   * brought one within the interval, and probes nothing. Returns a stop
+   * function for shutdown.
+   */
+  startClaudeModelRefresh(args: {
+    intervalMs: number
+    retryMs: number
+    /** Before the first probe, e.g. the login shell's PATH, where `claude` is found. */
+    ready?: Promise<unknown>
+    log?: (outcome: ClaudeModelProbeOutcome) => void
+  }): () => void {
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = async (options?: { ifOlderThanMs: number }) => {
+      if (stopped) return
+      const outcome = await this.probeClaudeModelCatalog(options)
+      args.log?.(outcome)
+      if (stopped) return
+      timer = setTimeout(
+        () => void tick({ ifOlderThanMs: args.intervalMs }),
+        outcome === "failed" ? args.retryMs : args.intervalMs,
+      )
+      timer.unref?.()
+    }
+    void Promise.resolve(args.ready).then(() => tick(), () => tick())
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }
 
   /**
@@ -1593,6 +2071,7 @@ export class AgentCoordinator {
     try {
       const models = await this.cursorManager.listModels()
       this.cursorModelCatalogApplied = true
+      void this.modelCache?.record("cursor", models)
       if (applyCursorModels(models)) {
         this.emitStateChange(undefined, { immediate: true })
       }
@@ -1616,6 +2095,7 @@ export class AgentCoordinator {
     this.codexModelCatalogRefresh = (async () => {
       try {
         const models = await this.codexManager.listModels(homedir())
+        if (models) void this.modelCache?.record("codex", [...models])
         if (models && applyCodexModels(models)) {
           this.emitStateChange(undefined, { immediate: true })
         }
@@ -1658,13 +2138,23 @@ export class AgentCoordinator {
     return options.provider ?? currentProvider ?? "claude"
   }
 
-  private getProviderSettings(provider: AgentProvider, options: SendMessageOptions) {
+  /** `chatId` names the chat whose live session a turn without options carries on. */
+  private getProviderSettings(provider: AgentProvider, options: SendMessageOptions, chatId?: string) {
     const catalog = getServerProviderCatalog(provider)
     if (provider === "claude") {
       const model = normalizeServerModel(provider, options.model)
-      const modelOptions = normalizeClaudeModelOptions(model, options.modelOptions, options.effort)
+      // A turn nobody picked options for (a report, a message from another
+      // chat, a schedule) keeps the live session's effort and fast mode.
+      // Falling back to the defaults instead would restart a session that runs
+      // at another effort, and switch back on the user's next turn.
+      const live = options.modelOptions?.claude || !chatId ? undefined : this.claudeSessions.get(chatId)
+      const modelOptions = normalizeClaudeModelOptions(
+        model,
+        live ? { claude: { fastMode: live.serviceTier === "fast" } } : options.modelOptions,
+        options.effort ?? live?.effort,
+      )
       return {
-        model: resolveClaudeApiModelId(model, modelOptions.contextWindow),
+        model: resolveClaudeApiModelId(model),
         effort: modelOptions.reasoningEffort,
         serviceTier: serviceTierFromModelOptions(modelOptions),
         planMode: catalog.supportsPlanMode ? Boolean(options.planMode) : false,
@@ -1739,9 +2229,12 @@ export class AgentCoordinator {
 
   private async dequeueAndStartQueuedMessage(chatId: string, queuedMessage: QueuedChatMessage, options?: { steered?: boolean }) {
     await this.store.removeQueuedMessage(chatId, queuedMessage.id)
+    // Before the turn starts, as a send from the parent arms it: a stop since
+    // the message was queued may have released the report it was owed.
+    await this.orchestration?.armReportForQueuedMessage(chatId, queuedMessage.source)
     const chat = this.store.requireChat(chatId)
     const provider = this.resolveProvider(queuedMessage, chat.provider)
-    const settings = this.getProviderSettings(provider, queuedMessage)
+    const settings = this.getProviderSettings(provider, queuedMessage, chatId)
     await this.startTurnForChat({
       chatId,
       provider,
@@ -1755,6 +2248,7 @@ export class AgentCoordinator {
       appendUserPrompt: true,
       steered: options?.steered,
       source: queuedMessage.source,
+      sentAt: queuedMessage.createdAt,
     })
   }
 
@@ -1955,6 +2449,13 @@ export class AgentCoordinator {
     }
     await this.store.setPlanMode(args.chatId, args.planMode)
     await this.store.setAutoPlan(args.chatId, args.autoPlan)
+    // Staged settings were for the first message sent after them, which is
+    // this one. A message queued before they were set ran with its own, and
+    // leaves them for the next; a tie counts as before, since one queued
+    // after them was sent with them and leaving them changes nothing.
+    if (chat.nextRun && (args.sentAt === undefined || args.sentAt > chat.nextRun.setAt)) {
+      await this.store.setChatNextRun(args.chatId, null)
+    }
 
     // Lazy: `getMessages` reads the whole payload sidecar (its own docstring
     // says it is "for export, handoff and fork, not for anything that runs per
@@ -2047,14 +2548,18 @@ export class AgentCoordinator {
           },
           requestInput: (request, callSignal) => this.requestToolInput(args.chatId, request, callSignal),
           orchestration: this.orchestration ?? undefined,
+          projectId: project.id,
+          secrets: this.secrets,
         })
         return active.customTools.execute(name, input, signal)
       },
     }
+    // The same tools for `kanna <tool>` in the agent's shell, as this chat.
+    const toolEnv = this.toolGateway?.register(args.chatId, customTools)
 
     // Wire-only injections. The transcript above stores the user's typed text
     // verbatim; anything Kanna adds for the harness is applied here and never
-    // persisted (the `steered` flag on the entry drives the UI affordance).
+    // persisted (the entry records the steer in its `steered` flag instead).
     //
     // Steer: prefix the mid-turn <system-message> block — or suffix it when
     // the message is a slash invocation, since claude/pi only expand a message
@@ -2087,7 +2592,12 @@ export class AgentCoordinator {
     // Orchestration: who sent this prompt when it was not the user, and which
     // sub-chats of this one are still running. The second matters most after a
     // steer, which ends the turn that was tracking them.
-    for (const notice of this.orchestration?.buildTurnNotices(args.chatId, args.source) ?? []) {
+    const turnNotices = this.orchestration?.buildTurnNotices(args.chatId, args.source, {
+      provider: args.provider,
+      planMode: args.planMode,
+      autoPlan: args.autoPlan,
+    }) ?? []
+    for (const notice of turnNotices) {
       wireContent = appendSystemMessageBlock(wireContent, notice)
     }
 
@@ -2099,6 +2609,13 @@ export class AgentCoordinator {
       wireContent = buildHandoffMessageContent(contextBlock.text, wireContent)
     }
 
+    // Read at each turn start, so a chat made a delegator mid-way is told on
+    // its next turn.
+    const delegator = Boolean(this.store.getChat(args.chatId)?.delegator)
+    // Also read here, so the setting reaches the next turn and never a running
+    // one. Only Claude and Codex can be started without the user's servers:
+    // cursor-agent and grok have no launch option for it, and Pi has no MCP.
+    const disablePreconfiguredMcp = this.disablePreconfiguredMcp()
     let turn: HarnessTurn
     if (args.provider === "claude") {
       turn = await this.startClaudeTurn({
@@ -2109,10 +2626,14 @@ export class AgentCoordinator {
         serviceTier: args.serviceTier,
         planMode: args.planMode,
         autoPlan: args.autoPlan,
+        delegator,
+        disablePreconfiguredMcp,
         sessionToken: chat.pendingForkSessionToken ?? chat.sessionToken,
         forkSession: Boolean(chat.pendingForkSessionToken),
+        ...(chat.pendingForkSessionToken && chat.pendingForkAt ? { resumeSessionAt: chat.pendingForkAt } : {}),
         onToolRequest,
         customTools,
+        env: toolEnv,
       })
     } else if (args.provider === "cursor") {
       // Refresh the model catalog off the turn's critical path if a previous
@@ -2123,12 +2644,13 @@ export class AgentCoordinator {
       // so Kanna's session instructions ride the user-text path instead.
       cursorContent = appendSystemMessageBlock(
         cursorContent,
-        buildKannaSystemMessage(buildKannaAgentId("cursor", args.model))
+        buildKannaSystemMessage(buildKannaAgentId("cursor", args.model), { delegator })
       )
       // Cursor cannot fork (see canForkChat), so a turn always resumes its own session.
       turn = await this.cursorManager.startTurn({
         cwd: project.localPath,
         customTools,
+        env: toolEnv,
         content: cursorContent,
         model: args.model,
         sessionToken: chat.sessionToken,
@@ -2138,11 +2660,12 @@ export class AgentCoordinator {
       let grokContent = buildPromptText(wireContent, args.attachments)
       grokContent = appendSystemMessageBlock(
         grokContent,
-        // Grok is not handed the Kanna tools, so it is not told about them.
-        buildKannaSystemMessage(buildKannaAgentId("grok", args.model), { tools: false }),
+        // Grok takes no MCP tools, so it reaches Kanna's through its shell.
+        buildKannaSystemMessage(buildKannaAgentId("grok", args.model), toolEnv ? { tools: "cli", delegator } : { tools: false }),
       )
       turn = await this.grokManager.startTurn({
         cwd: project.localPath,
+        env: toolEnv,
         content: grokContent,
         model: args.model,
         effort: args.effort,
@@ -2159,22 +2682,27 @@ export class AgentCoordinator {
         chatId: args.chatId,
         cwd: project.localPath,
         customTools,
+        env: toolEnv,
         content: buildPromptText(wireContent, args.attachments),
         model: args.model,
         effort: normalizePiModelOptions(undefined, args.effort).reasoningEffort,
         sessionToken: chat.pendingForkSessionToken ?? chat.sessionToken,
         forkSession: Boolean(chat.pendingForkSessionToken),
         connection,
+        delegator,
       })
     } else {
       const started = await this.codexManager.startSession({
         chatId: args.chatId,
         cwd: project.localPath,
         customTools,
+        env: toolEnv,
         model: args.model,
         serviceTier: args.serviceTier,
         sessionToken: chat.sessionToken,
         pendingForkSessionToken: chat.pendingForkSessionToken,
+        pendingForkAt: chat.pendingForkAt,
+        disablePreconfiguredMcp,
       })
       if (chat.pendingForkSessionToken && started?.sessionToken) {
         await this.store.setPendingForkSessionToken(args.chatId, null)
@@ -2189,6 +2717,10 @@ export class AgentCoordinator {
         effort: args.effort as CodexReasoningEffort | undefined,
         serviceTier: args.serviceTier,
         planMode: args.planMode,
+        delegator,
+        // Kanna, not the model, asks for a Codex plan to be approved, so the
+        // notice above cannot stop that one. See `agent-to-agent.ts`.
+        skipPlanApproval: this.orchestration?.isAgentToAgent(args.chatId, args.source) ?? false,
         onToolRequest,
       })
     }
@@ -2202,6 +2734,7 @@ export class AgentCoordinator {
       serviceTier: args.serviceTier,
       planMode: args.planMode,
       autoPlan: args.autoPlan,
+      delegator,
       status: args.provider === "claude" ? "running" : "starting",
       pendingTool: null,
       postToolFollowUp: null,
@@ -2243,6 +2776,7 @@ export class AgentCoordinator {
       session.nextPromptSeq = promptSeq
       session.pendingPrompts.push({ seq: promptSeq, id: promptId })
       active.claudePromptSeq = promptSeq
+      active.claudeSessionId = session.id
       logClaudeSteer("claude_prompt_sent", {
         chatId: args.chatId,
         sessionId: session.id,
@@ -2277,22 +2811,35 @@ export class AgentCoordinator {
     serviceTier?: "fast"
     planMode: boolean
     autoPlan: boolean
+    delegator: boolean
+    disablePreconfiguredMcp?: boolean
     sessionToken: string | null
     forkSession: boolean
+    resumeSessionAt?: string
     customTools?: KannaToolHost
+    env?: Record<string, string>
     onToolRequest: (request: HarnessToolRequest) => Promise<unknown>
   }): Promise<HarnessTurn> {
+    this.cancelIdleClose(args.chatId)
+    await this.awaitIdleClosing(args.chatId)
     let session = this.claudeSessions.get(args.chatId)
 
     // autoPlan changes the SDK's `tools` allowlist, which is fixed at query()
     // time — unlike planMode (setPermissionMode) it can only be applied by
     // restarting the session. The restart resumes by sessionToken, so the
-    // conversation carries over.
+    // conversation carries over. The delegator instructions are part of the
+    // system prompt, fixed at the same time, so a chat that became a
+    // delegator or stopped being one restarts the same way, and the resumed
+    // session hears the new prompt (see claudeSystemPrompt). The MCP servers
+    // are fixed at launch too (claudeLaunchOptions).
+    const disablePreconfiguredMcp = Boolean(args.disablePreconfiguredMcp)
     if (
       !session
       || session.localPath !== args.localPath
       || session.effort !== args.effort
       || session.autoPlan !== args.autoPlan
+      || session.delegator !== args.delegator
+      || session.disablePreconfiguredMcp !== disablePreconfiguredMcp
       || args.forkSession
     ) {
       if (session) {
@@ -2300,6 +2847,7 @@ export class AgentCoordinator {
         this.claudeSessions.delete(args.chatId)
       }
 
+      const scheduledJobs = new ClaudeScheduledJobs()
       const started = await this.startClaudeSessionFn({
         localPath: args.localPath,
         model: args.model,
@@ -2307,12 +2855,21 @@ export class AgentCoordinator {
         serviceTier: args.serviceTier,
         planMode: args.planMode,
         autoPlan: args.autoPlan,
+        delegator: args.delegator,
+        ...(disablePreconfiguredMcp ? { disablePreconfiguredMcp: true } : {}),
         sessionToken: args.sessionToken,
         forkSession: args.forkSession,
+        ...(args.resumeSessionAt ? { resumeSessionAt: args.resumeSessionAt } : {}),
         onToolRequest: args.onToolRequest,
         customTools: args.customTools,
+        ...(args.env ? { env: args.env } : {}),
         onRateLimitEvent: (info) => this.onClaudeRateLimit?.(info),
-        onSubagentActivity: (update) => this.applySubagentActivity(args.chatId, update),
+        onSubagentActivity: (update) => {
+          this.applySubagentActivity(args.chatId, update)
+          this.touchIdleClose(args.chatId)
+        },
+        // This process's own: a restart's replacement starts with none.
+        onScheduledJob: (report) => scheduledJobs.apply(report, Date.now()),
       })
       this.refreshClaudeModelCatalog(started)
 
@@ -2327,7 +2884,10 @@ export class AgentCoordinator {
         serviceTier: args.serviceTier,
         planMode: args.planMode,
         autoPlan: args.autoPlan,
+        delegator: args.delegator,
+        disablePreconfiguredMcp,
         sessionToken: args.sessionToken,
+        scheduledJobs,
         accountInfoLoaded: false,
         nextPromptSeq: 0,
         pendingPrompts: [],
@@ -2369,17 +2929,9 @@ export class AgentCoordinator {
    * transcript entry.
    */
   async send(command: Extract<ClientCommand, { type: "chat.send" }>, extras?: { source?: MessageSource }) {
-    let chatId = command.chatId
-
-
-    if (!chatId) {
-      if (!command.projectId) {
-        throw new Error("Missing projectId for new chat")
-      }
-      const created = await this.store.createChat(command.projectId)
-      chatId = created.id
-      this.analytics.track("chat_created")
-    }
+    // A send that makes its chat goes through `ChatCommands.send`, which makes it first.
+    const chatId = command.chatId
+    if (!chatId) throw new Error("Missing chatId")
 
     const chat = this.store.requireChat(chatId)
     // Sending a message to an archived chat resurrects it (viewing alone
@@ -2405,7 +2957,13 @@ export class AgentCoordinator {
     }
 
     const provider = this.resolveProvider(command, chat.provider)
-    const settings = this.getProviderSettings(provider, command)
+    // The first send is when a new chat gets its provider. One without the
+    // Kanna tools has nothing to delegate with, so it starts as a normal chat
+    // whatever Delegator mode made it (see `ChatCommands.create`).
+    if (!chat.provider && chat.delegator && !providerHasKannaTools(provider)) {
+      await this.store.setChatDelegator(chatId, false)
+    }
+    const settings = this.getProviderSettings(provider, command, chatId)
     // The count is of messages people send.
     if (!extras?.source) this.analytics.track("message_sent")
     await this.startTurnForChat({
@@ -2678,7 +3236,7 @@ export class AgentCoordinator {
     return true
   }
 
-  async forkChat(chatId: string, lineage?: { parentChatId?: string; createdByChatId?: string }) {
+  async forkChat(chatId: string, lineage?: { parentChatId?: string; createdByChatId?: string }, options?: { hidden?: boolean }) {
     const chat = this.store.requireChat(chatId)
     if (!chat.provider) {
       throw new Error("Chat must have a provider before forking")
@@ -2692,7 +3250,7 @@ export class AgentCoordinator {
     // tool calls whose results have not arrived. Nothing here touches the
     // source's turn — it keeps running.
     const running = this.activeTurns.has(chatId) || this.drainingStreams.has(chatId)
-    const forked = await this.store.forkChat(chatId, { atLastCompletedTurn: running, ...lineage })
+    const forked = await this.store.forkChat(chatId, { atLastCompletedTurn: running, ...lineage, ...options })
     this.analytics.track("chat_created")
     return { chatId: forked.id }
   }
@@ -2740,6 +3298,7 @@ export class AgentCoordinator {
    * normal completion path in runClaudeSession.
    */
   private async resumeBackgroundTurn(session: ClaudeSessionState) {
+    this.cancelIdleClose(session.chatId)
     const active: ActiveTurn = {
       chatId: session.chatId,
       provider: "claude",
@@ -2752,10 +3311,12 @@ export class AgentCoordinator {
         interrupt: session.session.interrupt,
         close: () => {},
       },
+      claudeSessionId: session.id,
       model: session.model,
       effort: session.effort,
       planMode: session.planMode,
       autoPlan: session.autoPlan,
+      delegator: session.delegator,
       status: "running",
       pendingTool: null,
       postToolFollowUp: null,
@@ -2772,6 +3333,7 @@ export class AgentCoordinator {
     const customToolEvents = new KannaToolEventFilter()
     try {
       for await (const event of session.session.stream) {
+        if (this.claudeSessions.get(session.chatId) === session) this.touchIdleClose(session.chatId)
         if (event.type === "session_token" && event.sessionToken) {
           session.sessionToken = event.sessionToken
           await this.store.setSessionToken(session.chatId, event.sessionToken)
@@ -2807,6 +3369,7 @@ export class AgentCoordinator {
         if (
           !this.activeTurns.has(session.chatId)
           && !session.suppressResume
+          && this.claudeSessions.get(session.chatId) === session
           && (
             event.entry.kind === "assistant_text"
             || event.entry.kind === "tool_call"
@@ -2820,7 +3383,13 @@ export class AgentCoordinator {
           session.suppressResume = false
         }
 
-        const active = this.activeTurns.get(session.chatId)
+        // Only this session's turn. A steer that restarts the session (after
+        // a delegator flip, an effort change) starts the replacement before
+        // this stream delivers the result of the prompt the steer cancelled,
+        // and the replacement numbers its prompts from 1 too, so that result
+        // would end the new turn as failed.
+        const current = this.activeTurns.get(session.chatId)
+        const active = current?.claudeSessionId === session.id ? current : undefined
         if (event.entry.kind === "system_init" && active) {
           active.status = "running"
           const chat = this.store.getChat(session.chatId)
@@ -2877,7 +3446,7 @@ export class AgentCoordinator {
       }
     } catch (error) {
       const active = this.activeTurns.get(session.chatId)
-      if (active && !active.cancelRequested) {
+      if (active?.claudeSessionId === session.id && !active.cancelRequested) {
         const message = error instanceof Error ? error.message : String(error)
         await this.store.appendMessage(
           session.chatId,
@@ -2899,8 +3468,13 @@ export class AgentCoordinator {
       if (this.claudeSessions.get(session.chatId) === session) {
         this.claudeSessions.delete(session.chatId)
       }
+      // Only this session's turn. A restart registers the replacement's turn
+      // before the old stream ends (the CLI takes a while to exit), and
+      // dropping that one left the chat with no turn to finish: its first
+      // reply re-registered it as a background turn, the prompt's result
+      // could not close that, and the chat read "running" until stopped.
       const active = this.activeTurns.get(session.chatId)
-      if (active?.provider === "claude") {
+      if (active?.provider === "claude" && active.claudeSessionId === session.id) {
         active.customTools?.abort()
         if (active.cancelRequested && !active.cancelRecorded) {
           await this.store.recordTurnCancelled(session.chatId)
@@ -2915,8 +3489,11 @@ export class AgentCoordinator {
         this.foregroundTasks.delete(session.chatId)
       }
       session.session.close()
+      session.onStreamEnd?.()
       this.emitStateChange(session.chatId)
-      this.notifySettled(session.chatId)
+      // An idle close ends a chat that had already settled; telling the
+      // orchestrator again would read as a new turn's end.
+      if (!session.idleClosed) this.notifySettled(session.chatId)
     }
   }
 
@@ -3085,12 +3662,16 @@ export class AgentCoordinator {
     }
   }
 
-  async cancel(chatId: string, options?: { hideInterrupted?: boolean }) {
+  /**
+   * `cascade: false` is "Stop this turn": the sub-chats this chat started go
+   * on, and still report here when they finish. Without it they stop too.
+   */
+  async cancel(chatId: string, options?: { hideInterrupted?: boolean; cascade?: boolean }) {
     // A steer hides its interrupt and replaces the turn, and a shutdown brings
     // it back, so neither is a stop. Fired even when nothing is running here:
     // an idle chat can still have sub-chats to stop.
     const stopped = !options?.hideInterrupted && !this.shuttingDown
-    if (stopped) this.onChatStopped?.(chatId)
+    if (stopped && options?.cascade !== false) this.onChatStopped?.(chatId)
 
     // Also clean up any draining stream for this chat.
     const draining = this.drainingStreams.get(chatId)
@@ -3218,6 +3799,47 @@ export class AgentCoordinator {
     })
   }
 
+  /**
+   * The user's answer to a `request_secrets` form. The values are stored
+   * here and go no further: the waiting tool is handed the names, which are
+   * all the agent and the transcript ever see.
+   */
+  async submitSecrets(command: Extract<ClientCommand, { type: "secrets.submit" }>): Promise<RequestSecretsToolResult> {
+    const active = this.activeTurns.get(command.chatId)
+    const pending = active?.pendingTool
+    if (!active || !pending) throw new Error("No pending tool request")
+    if (pending.toolUseId !== command.toolUseId || pending.tool.toolKind !== "request_secrets") {
+      throw new Error("Tool response does not match active request")
+    }
+    if (pending.submitting) throw new Error("These secrets are already being saved")
+    const chat = this.store.requireChat(command.chatId)
+    const project = this.store.getProject(chat.projectId)
+    if (!project) throw new Error("Project not found")
+
+    pending.submitting = true
+    let result: RequestSecretsToolResult
+    try {
+      result = await this.secrets.submitRequest({
+        project: { id: project.id, localPath: project.localPath },
+        chatId: command.chatId,
+        fields: pending.tool.input.fields,
+        values: command.values,
+        cancel: command.cancel,
+      })
+    } finally {
+      pending.submitting = false
+    }
+
+    // Stopped while the values were being stored: they are saved, and the
+    // tool has already been told it was cancelled.
+    if (active.pendingTool !== pending) return result
+    active.pendingTool = null
+    active.status = "running"
+    pending.resolve(result)
+    this.emitStateChange(command.chatId)
+    return result
+  }
+
   async respondTool(command: Extract<ClientCommand, { type: "chat.respondTool" }>) {
     const active = this.activeTurns.get(command.chatId)
     if (!active || !active.pendingTool) {
@@ -3227,6 +3849,9 @@ export class AgentCoordinator {
     const pending = active.pendingTool
     if (pending.toolUseId !== command.toolUseId) {
       throw new Error("Tool response does not match active request")
+    }
+    if (pending.tool.toolKind === "request_secrets") {
+      throw new Error("Answer request_secrets with secrets.submit")
     }
     pending.validateResult?.(command.result)
 

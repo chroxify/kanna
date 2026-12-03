@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test"
 import {
   DEFAULT_RIGHT_SIDEBAR_SIZE,
   migrateRightSidebarStore,
+  persistedChatViewers,
   RIGHT_SIDEBAR_MAX_WIDTH_PX,
   RIGHT_SIDEBAR_MIN_WIDTH_PX,
   useRightSidebarStore,
@@ -145,6 +146,39 @@ describe("rightSidebarStore", () => {
           },
         },
         chatViewers: {},
+        viewerWidthPx: null,
+      })
+    })
+
+    test("v10 keeps one viewer width for every chat, and drops each chat's own", () => {
+      const v9 = migrateRightSidebarStore({
+        size: 420,
+        chatViewers: {
+          "chat-1": { item: { kind: "chat", chatId: "a" }, expanded: false, widthPx: 520 },
+          "chat-2": { item: { kind: "file", projectId: "p", path: "a.md" }, expanded: false, widthPx: 700, returnTo: { item: { kind: "chat", chatId: "b" }, widthPx: 480 } },
+        },
+      }, 9)
+      expect(v9.chatViewers).toEqual({
+        "chat-1": { item: { kind: "chat", chatId: "a" }, expanded: false },
+        "chat-2": { item: { kind: "file", projectId: "p", path: "a.md" }, expanded: false, returnTo: { item: { kind: "chat", chatId: "b" } } },
+      })
+      expect(v9.viewerWidthPx).toBeNull()
+      expect(migrateRightSidebarStore({ size: 420, viewerWidthPx: 640 }, 10).viewerWidthPx).toBe(640)
+    })
+
+    test("v11 opens a ticket left open as its delegator's pane, and a chat forgets its ticket", () => {
+      const v10 = migrateRightSidebarStore({
+        size: 420,
+        chatViewers: {
+          "deleg": { item: { kind: "ticket", chatId: "deleg", ticketId: "tk_00000d" }, expanded: false },
+          "deleg-2": { item: { kind: "chat", chatId: "a", delegated: "deleg-2", ticket: "tk_00000e" }, expanded: false },
+          "chat-3": { item: { kind: "file", projectId: "p", path: "a.md" }, expanded: false, returnTo: { item: { kind: "ticket", chatId: "deleg", ticketId: "tk_00000d" } } },
+        },
+      }, 10)
+      expect(v10.chatViewers).toEqual({
+        "deleg": { item: { kind: "delegated", chatId: "deleg" }, expanded: false },
+        "deleg-2": { item: { kind: "chat", chatId: "a", delegated: "deleg-2" }, expanded: false },
+        "chat-3": { item: { kind: "file", projectId: "p", path: "a.md" }, expanded: false, returnTo: { item: { kind: "delegated", chatId: "deleg" } } },
       })
     })
 
@@ -153,5 +187,24 @@ describe("rightSidebarStore", () => {
       expect(migrateRightSidebarStore({ size: 44 }, 6).size).toBe(DEFAULT_RIGHT_SIDEBAR_SIZE)
       expect(migrateRightSidebarStore(null).size).toBe(DEFAULT_RIGHT_SIDEBAR_SIZE)
     })
+  })
+})
+
+describe("persistedChatViewers", () => {
+  const attachment = (name: string, mimeType: string) => ({
+    item: { kind: "attachment" as const, attachment: { url: `/api/chats/c1/media/${name}`, name, mimeType, size: 1 } },
+    expanded: false,
+  })
+
+  // A reload must never reopen something that downloads on mount.
+  test("keeps an attachment the viewer shows, and drops one it would only download", () => {
+    const kept = persistedChatViewers({ shot: attachment("a.png", "image/png"), zip: attachment("a.tar.gz", "application/gzip") })
+    expect(Object.keys(kept)).toEqual(["shot"])
+  })
+
+  test("a dropped attachment falls back to what it was opened over", () => {
+    const chat = { item: { kind: "chat" as const, chatId: "sub" }, expanded: false }
+    const kept = persistedChatViewers({ zip: { ...attachment("a.tar.gz", "application/gzip"), returnTo: chat } as never })
+    expect(kept.zip?.item).toEqual(chat.item)
   })
 })

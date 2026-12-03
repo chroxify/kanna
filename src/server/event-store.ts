@@ -1,3 +1,4 @@
+import { TurnFoldCache } from "./turn-folds"
 import type { PerformanceLog } from "./performance-log"
 import { appendFile, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises"
 import { existsSync, readFileSync as readFileSyncImmediate } from "node:fs"
@@ -6,8 +7,8 @@ import path from "node:path"
 import { getDataDir, LOG_PREFIX } from "../shared/branding"
 import { toMessagePreview } from "../shared/message-preview"
 import { buildTranscriptOutline, findTranscriptWindowStart } from "../shared/transcript-window"
-import type { TranscriptOutlineEntry } from "../shared/types"
-import type { AgentProvider, ChatSchedule, QueuedChatMessage, ResolvedChatReadAnchor, TranscriptEntry } from "../shared/types"
+import type { KannaStatus, TranscriptOutlineEntry } from "../shared/types"
+import type { AgentProvider, ChatNextRun, ChatSchedule, QueuedChatMessage, ResolvedChatReadAnchor, TranscriptEntry } from "../shared/types"
 import { STORE_VERSION } from "../shared/types"
 import {
   type ChatEvent,
@@ -23,6 +24,7 @@ import {
   cloneTranscriptEntries,
   cloneTranscriptEntriesForClient,
   createEmptyState,
+  tracksUnread,
 } from "./events"
 import { resolveLocalPath } from "./paths"
 // The sidebar's own quantization, imported rather than duplicated so the two
@@ -53,6 +55,8 @@ const STALE_CHAT_AUTO_ARCHIVE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 /** Chats this much older than the user's latest activity are hard-deleted (archived or not). */
 const STALE_CHAT_DELETE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000
 const SIDEBAR_PROJECT_ORDER_FILE = "sidebar-order.json"
+/** What `crypto.randomUUID` makes, and all a client may name a chat (`createChat`). */
+const CLIENT_CHAT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const CHAT_MESSAGE_PREVIEW_MAX_LENGTH = 160
 /**
  * Ceiling on a chat's remembered touched paths. A long-running chat that
@@ -176,6 +180,39 @@ export function findLastCompletedTurnEnd(entries: TranscriptEntry[]) {
 }
 
 /**
+ * Where a fork branches off its source's provider session: the provider's id
+ * for the last thing the fork's copied transcript keeps. Null when it has no
+ * such id (a provider without one, or turns recorded before they were kept).
+ *
+ * The fork's transcript stops at the source's last completed turn, but the
+ * provider forks its own copy of the session as it stands when the fork
+ * first runs. A source that ran more turns by then would hand those to the
+ * fork too, unseen in its transcript, unless the fork is cut here.
+ *
+ * - Claude: the uuid of the last message on the session's main chain, its
+ *   assistant text, tool call or tool result (`resumeSessionAt`). Not a
+ *   subagent's (their messages live in their own files), and not the turn's
+ *   `result`, which the session file does not hold.
+ * - Codex: the id of the last completed turn (`lastTurnId`), which its
+ *   `result` entry carries.
+ */
+export function forkPointOf(provider: AgentProvider, entries: readonly TranscriptEntry[]): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!
+    if (!entry.messageId) continue
+    if (provider === "claude") {
+      if (entry.parentToolUseId) continue
+      if (entry.kind === "assistant_text" || entry.kind === "tool_call" || entry.kind === "tool_result") return entry.messageId
+    } else if (provider === "codex") {
+      if (entry.kind === "result") return entry.messageId
+    } else {
+      return null
+    }
+  }
+  return null
+}
+
+/**
  * Re-derive the sidebar preview fields from a fork's copied transcript. Forks
  * of an idle chat inherit these from the source record instead (it is the same
  * conversation), but a fork taken mid-turn drops the running turn, so the
@@ -279,6 +316,9 @@ function getReplayEventPriority(event: StoreEvent) {
     case "chat_last_message_at_set":
     case "chat_report_owed_set":
     case "chat_parent_set":
+    case "chat_hidden_set":
+    case "chat_delegator_set":
+    case "chat_next_run_set":
       return 9
     case "chat_pin_set":
     case "chat_deleted":
@@ -322,6 +362,8 @@ export class EventStore {
   private readonly transcriptsDir: string
   /** Written once `slimTranscripts` has swept this data dir. */
   private readonly slimMarkerPath: string
+  /** Written once `migrateSidebarVisibility` has run on this data dir. */
+  private readonly visibilityMarkerPath: string
   private readonly sidebarProjectOrderPath: string
   private legacyMessagesByChatId = new Map<string, TranscriptEntry[]>()
   private legacySidebarProjectOrder: string[] = []
@@ -362,6 +404,7 @@ export class EventStore {
     this.schedulesLogPath = path.join(this.dataDir, "schedules.jsonl")
     this.transcriptsDir = path.join(this.dataDir, "transcripts")
     this.slimMarkerPath = path.join(this.dataDir, "transcripts-slim.json")
+    this.visibilityMarkerPath = path.join(this.dataDir, "sidebar-visibility.json")
     this.sidebarProjectOrderPath = path.join(this.dataDir, SIDEBAR_PROJECT_ORDER_FILE)
   }
 
@@ -385,6 +428,7 @@ export class EventStore {
     await this.loadSnapshot()
     await this.replayLogs()
     await this.hydrateChatMetadataFromTranscripts()
+    await this.migrateSidebarVisibility()
     await this.loadSidebarProjectOrder()
     if (!(await this.hasLegacyTranscriptData()) && await this.shouldCompact()) {
       await this.compact()
@@ -490,7 +534,8 @@ export class EventStore {
         const { touchedPaths, ...rest } = chat
         this.state.chatsById.set(chat.id, {
           ...rest,
-          unread: chat.unread ?? false,
+          // A snapshot from before `tracksUnread` can hold a mark on a sub-chat.
+          unread: (chat.unread ?? false) && tracksUnread(chat),
           readAnchor: chat.readAnchor ?? null,
           pendingForkSessionToken: chat.pendingForkSessionToken ?? null,
           // Snapshots written before base blobs carry bare paths; they keep
@@ -771,9 +816,37 @@ export class EventStore {
           ...(event.lastTurnEndedAt != null ? { lastTurnEndedAt: event.lastTurnEndedAt } : {}),
           ...(event.parentChatId ? { parentChatId: event.parentChatId } : {}),
           ...(event.forkedFromChatId ? { forkedFromChatId: event.forkedFromChatId } : {}),
+          ...(event.forkedFromChatId && event.forkedEntryCount != null ? { forkedEntryCount: event.forkedEntryCount } : {}),
           ...(event.createdByChatId ? { createdByChatId: event.createdByChatId } : {}),
+          ...(event.delegator ? { delegator: true as const } : {}),
+          ...(event.hidden ? { hidden: true as const } : {}),
         }
         this.state.chatsById.set(chat.id, chat)
+        break
+      }
+      case "chat_hidden_set": {
+        const chat = this.state.chatsById.get(event.chatId)
+        if (!chat) break
+        // Where the chat is shown, not activity in it: `updatedAt` stays put.
+        if (event.hidden) chat.hidden = true
+        else delete chat.hidden
+        if (!tracksUnread(chat)) chat.unread = false
+        break
+      }
+      case "chat_next_run_set": {
+        const chat = this.state.chatsById.get(event.chatId)
+        if (!chat) break
+        // A setting, not activity: `updatedAt` stays put so the sidebar does not reorder.
+        if (event.nextRun) chat.nextRun = event.nextRun
+        else delete chat.nextRun
+        break
+      }
+      case "chat_delegator_set": {
+        const chat = this.state.chatsById.get(event.chatId)
+        if (!chat) break
+        // A setting, not activity: `updatedAt` stays put so the sidebar does not reorder.
+        if (event.delegator) chat.delegator = true
+        else delete chat.delegator
         break
       }
       case "chat_report_owed_set": {
@@ -784,9 +857,12 @@ export class EventStore {
         if (event.owed) {
           chat.reportOwed = true
           if (event.reportedThrough !== undefined) chat.reportedThrough = event.reportedThrough
+          else if (event.scheduleId) chat.reportScheduleId = event.scheduleId
+          else delete chat.reportScheduleId
         } else {
           delete chat.reportOwed
           delete chat.reportedThrough
+          delete chat.reportScheduleId
         }
         break
       }
@@ -798,6 +874,7 @@ export class EventStore {
         else delete chat.parentChatId
         if (event.parentChatId && event.adopted) chat.adopted = true
         else delete chat.adopted
+        if (!tracksUnread(chat)) chat.unread = false
         break
       }
       case "schedule_set": {
@@ -870,7 +947,7 @@ export class EventStore {
       case "chat_read_state_set": {
         const chat = this.state.chatsById.get(event.chatId)
         if (!chat) break
-        chat.unread = event.unread
+        chat.unread = event.unread && tracksUnread(chat)
         chat.updatedAt = event.timestamp
         break
       }
@@ -969,7 +1046,7 @@ export class EventStore {
         const chat = this.state.chatsById.get(event.chatId)
         if (!chat) break
         chat.updatedAt = event.timestamp
-        chat.unread = true
+        chat.unread = tracksUnread(chat)
         chat.lastTurnOutcome = "success"
         chat.lastTurnEndedAt = event.timestamp
         break
@@ -978,7 +1055,7 @@ export class EventStore {
         const chat = this.state.chatsById.get(event.chatId)
         if (!chat) break
         chat.updatedAt = event.timestamp
-        chat.unread = true
+        chat.unread = tracksUnread(chat)
         chat.lastTurnOutcome = "failed"
         chat.lastTurnEndedAt = event.timestamp
         break
@@ -1012,6 +1089,7 @@ export class EventStore {
         const chat = this.state.chatsById.get(event.chatId)
         if (!chat) break
         chat.pendingForkSessionToken = event.pendingForkSessionToken
+        chat.pendingForkAt = event.pendingForkAt ?? null
         chat.updatedAt = event.timestamp
         break
       }
@@ -1419,12 +1497,24 @@ export class EventStore {
     return write
   }
 
-  async createChat(projectId: string, lineage?: { parentChatId?: string; createdByChatId?: string }) {
+  async createChat(
+    projectId: string,
+    lineage?: { parentChatId?: string; createdByChatId?: string },
+    options?: { delegator?: boolean; chatId?: string; hidden?: boolean },
+  ) {
     const project = this.state.projectsById.get(projectId)
     if (!project || project.deletedAt) {
       throw new Error("Project not found")
     }
-    const chatId = crypto.randomUUID()
+    // The web client names a chat it starts, so it can be on the chat's page
+    // before this answers. The id becomes file names (the transcript, its
+    // payloads, its media folder), so nothing but a UUID is taken. A deleted
+    // chat still holds its id.
+    if (options?.chatId !== undefined) {
+      if (!CLIENT_CHAT_ID_PATTERN.test(options.chatId)) throw new Error("Invalid chat id")
+      if (this.state.chatsById.has(options.chatId)) throw new Error("Chat already exists")
+    }
+    const chatId = options?.chatId ?? crypto.randomUUID()
     const event: ChatEvent = {
       v: STORE_VERSION,
       type: "chat_created",
@@ -1434,6 +1524,9 @@ export class EventStore {
       title: "New Chat",
       ...(lineage?.parentChatId ? { parentChatId: lineage.parentChatId } : {}),
       ...(lineage?.createdByChatId ? { createdByChatId: lineage.createdByChatId } : {}),
+      ...(options?.delegator ? { delegator: true } : {}),
+      // A chat started under another is shown with it unless told otherwise.
+      ...((options?.hidden ?? Boolean(lineage?.parentChatId)) ? { hidden: true } : {}),
     }
     await this.append(this.chatsLogPath, event)
     return this.state.chatsById.get(chatId)!
@@ -1449,7 +1542,7 @@ export class EventStore {
    */
   async forkChat(
     sourceChatId: string,
-    options?: { atLastCompletedTurn?: boolean; parentChatId?: string; createdByChatId?: string },
+    options?: { atLastCompletedTurn?: boolean; parentChatId?: string; createdByChatId?: string; hidden?: boolean },
   ) {
     const sourceChat = this.requireChat(sourceChatId)
     const sourceSessionToken = sourceChat.sessionToken ?? sourceChat.pendingForkSessionToken ?? null
@@ -1499,8 +1592,17 @@ export class EventStore {
       // by creation time alone.
       ...(sourceChat.lastTurnEndedAt != null ? { lastTurnEndedAt: sourceChat.lastTurnEndedAt } : {}),
       forkedFromChatId: sourceChatId,
+      // Where the copied history ends, for the "Forked from" line the fork's
+      // transcript draws there (`forkEntryCount`).
+      forkedEntryCount: branchPoint,
+      // A delegator's fork is a delegator: the same conversation under the
+      // same system prompt, so the fork's first turn reads the source's cache.
+      ...(sourceChat.delegator ? { delegator: true as const } : {}),
       ...(options?.parentChatId ? { parentChatId: options.parentChatId } : {}),
       ...(options?.createdByChatId ? { createdByChatId: options.createdByChatId } : {}),
+      // The source's visibility is not inherited: the fork is a new chat, and
+      // where it is shown depends on who made it, as for `createChat`.
+      ...((options?.hidden ?? Boolean(options?.parentChatId)) ? { hidden: true } : {}),
     }
     await this.append(this.chatsLogPath, createEvent)
     // The fork carries the same conversation, so it carries the same claim on
@@ -1514,7 +1616,7 @@ export class EventStore {
     await this.setChatProvider(chatId, sourceChat.provider)
     await this.setPlanMode(chatId, sourceChat.planMode)
     await this.setAutoPlan(chatId, sourceChat.autoPlan)
-    await this.setPendingForkSessionToken(chatId, sourceSessionToken)
+    await this.setPendingForkSessionToken(chatId, sourceSessionToken, forkPointOf(sourceChat.provider, allEntries.slice(0, branchPoint)))
 
     // The fork gets its own copy of any images, and its entries point at
     // that copy, so deleting the source later does not blank its screenshots.
@@ -1839,16 +1941,37 @@ export class EventStore {
     await this.append(this.chatsLogPath, event)
   }
 
-  /** Marks whether a sub-chat still owes its parent a report. See `ChatRecord.reportOwed`. */
-  async setReportOwed(chatId: string, owed: boolean) {
+  /**
+   * Marks whether a sub-chat still owes its parent a report. See
+   * `ChatRecord.reportOwed`. `scheduleId` arms it for a schedule's run
+   * (`ChatRecord.reportScheduleId`); arming without it, on a chat that owes
+   * one for a schedule, makes the report the parent's own.
+   */
+  async setReportOwed(chatId: string, owed: boolean, options?: { scheduleId?: string }) {
     const chat = this.requireChat(chatId)
-    if (Boolean(chat.reportOwed) === owed) return
+    const scheduleId = owed ? options?.scheduleId : undefined
+    if (Boolean(chat.reportOwed) === owed && chat.reportScheduleId === scheduleId) return
     const event: ChatEvent = {
       v: STORE_VERSION,
       type: "chat_report_owed_set",
       timestamp: Date.now(),
       chatId,
       owed,
+      ...(scheduleId ? { scheduleId } : {}),
+    }
+    await this.append(this.chatsLogPath, event)
+  }
+
+  /** Makes a chat a delegator, or an ordinary chat again. See `ChatRecord.delegator`. */
+  async setChatDelegator(chatId: string, delegator: boolean) {
+    const chat = this.requireChat(chatId)
+    if (Boolean(chat.delegator) === delegator) return
+    const event: ChatEvent = {
+      v: STORE_VERSION,
+      type: "chat_delegator_set",
+      timestamp: Date.now(),
+      chatId,
+      delegator,
     }
     await this.append(this.chatsLogPath, event)
   }
@@ -1889,6 +2012,53 @@ export class EventStore {
       adopted,
     }
     await this.append(this.chatsLogPath, event)
+  }
+
+  /** Lists a chat, or leaves it out of the lists. See `ChatRecord.hidden`. */
+  async setChatHidden(chatId: string, hidden: boolean) {
+    const chat = this.requireChat(chatId)
+    if (Boolean(chat.hidden) === hidden) return
+    const event: ChatEvent = {
+      v: STORE_VERSION,
+      type: "chat_hidden_set",
+      timestamp: Date.now(),
+      chatId,
+      hidden,
+    }
+    await this.append(this.chatsLogPath, event)
+  }
+
+  /** Stages run settings for a chat's next turn, or clears them. See `ChatNextRun`. */
+  async setChatNextRun(chatId: string, nextRun: ChatNextRun | null) {
+    const chat = this.requireChat(chatId)
+    if (!chat.nextRun && !nextRun) return
+    const event: ChatEvent = {
+      v: STORE_VERSION,
+      type: "chat_next_run_set",
+      timestamp: Date.now(),
+      chatId,
+      nextRun,
+    }
+    await this.append(this.chatsLogPath, event)
+  }
+
+  /**
+   * Writes `ChatRecord.hidden` for the chats made before it was stored, from
+   * the rule that decided it until then: a chat is hidden when it has a parent
+   * that started it rather than adopted it. Every chat starts listed, so only
+   * those get an event.
+   *
+   * Runs once per data dir, recorded by a marker file written after the
+   * events. A boot cut short between the two runs it again, which changes
+   * nothing: each event is skipped when the chat already holds its value.
+   */
+  private async migrateSidebarVisibility() {
+    if (existsSync(this.visibilityMarkerPath)) return
+    for (const chat of this.state.chatsById.values()) {
+      if (chat.deletedAt || chat.parentChatId == null || chat.adopted) continue
+      await this.setChatHidden(chat.id, true)
+    }
+    await writeFile(this.visibilityMarkerPath, `${JSON.stringify({ version: 1, completedAt: Date.now() })}\n`, "utf8")
   }
 
   /** Creates the schedule, or replaces the one with the same id. */
@@ -2303,15 +2473,18 @@ export class EventStore {
     await this.append(this.turnsLogPath, event)
   }
 
-  async setPendingForkSessionToken(chatId: string, pendingForkSessionToken: string | null) {
+  /** `pendingForkAt` is where the fork branches off that session (`ChatRecord.pendingForkAt`); cleared with the token. */
+  async setPendingForkSessionToken(chatId: string, pendingForkSessionToken: string | null, pendingForkAt: string | null = null) {
     const chat = this.requireChat(chatId)
-    if ((chat.pendingForkSessionToken ?? null) === pendingForkSessionToken) return
+    const at = pendingForkSessionToken === null ? null : pendingForkAt
+    if ((chat.pendingForkSessionToken ?? null) === pendingForkSessionToken && (chat.pendingForkAt ?? null) === at) return
     const event: TurnEvent = {
       v: STORE_VERSION,
       type: "pending_fork_session_token_set",
       timestamp: Date.now(),
       chatId,
       pendingForkSessionToken,
+      ...(at !== null ? { pendingForkAt: at } : {}),
     }
     await this.append(this.turnsLogPath, event)
   }
@@ -2389,7 +2562,7 @@ export class EventStore {
    * any subscriber holds. `startIndex` records where the clone begins so the
    * router can still slice per socket.
    */
-  getClientTranscript(chatId: string, fromIndex = 0) {
+  getClientTranscript(chatId: string, fromIndex = 0, options?: { status?: KannaStatus; foldsFrom?: number }) {
     const entries = this.getTranscriptEntries(chatId)
     const start = Math.max(0, Math.min(fromIndex, entries.length))
     return {
@@ -2400,7 +2573,33 @@ export class EventStore {
       startIndex: start,
       readAnchor: this.getChatReadAnchor(chatId),
       outline: this.getTranscriptOutline(chatId, entries),
+      ...this.forkEntryCountField(chatId, entries),
+      // Only when asked with the chat's status, which says whether its
+      // newest turn is over (server/turn-folds.ts). For the window the
+      // client holds (`foldsFrom`), not for the slice cloned here: a streamed
+      // push clones only the tail, and folds cut to the tail left out every
+      // earlier turn's.
+      ...(options?.status ? { turnFolds: this.turnFolds.get(entries, options.status, options.foldsFrom ?? start) } : {}),
     }
+  }
+
+  private readonly turnFolds = new TurnFoldCache()
+
+  /**
+   * On a fork, the index its own history starts at: the copied entries come
+   * first, and the transcript draws "Forked from" after them.
+   *
+   * A fork records the count when it is made. One made before that did not,
+   * and gets it from the clock instead: every copied entry was written before
+   * the fork was created, and everything the fork wrote itself came after.
+   */
+  private forkEntryCountField(chatId: string, entries: TranscriptEntry[]): { forkEntryCount?: number } {
+    const chat = this.state.chatsById.get(chatId)
+    if (!chat?.forkedFromChatId) return {}
+    if (chat.forkedEntryCount != null) return { forkEntryCount: Math.min(chat.forkedEntryCount, entries.length) }
+    let count = 0
+    while (count < entries.length && entries[count]!.createdAt < chat.createdAt) count += 1
+    return { forkEntryCount: count }
   }
 
   /**

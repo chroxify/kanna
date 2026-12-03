@@ -12,15 +12,19 @@ import {
 } from "../../components/chat-ui/chat-reference"
 import { renderChatStatusDot } from "../../components/chat-ui/ThreadRowContent"
 import { scheduleEditPrompt } from "../../components/chat-ui/widgets/SchedulesWidget"
-import { TranscriptRenderOptionsProvider } from "../../components/messages/render-context"
+import { TranscriptRenderOptionsProvider, type SubmitSecrets } from "../../components/messages/render-context"
+import type { RequestSecretsToolResult, SecretsListResult } from "../../../shared/secrets"
+import { loadSecretBackend } from "../../lib/secret-storage"
 import { ToolPayloadProvider } from "../../components/messages/tool-payload-context"
-import { ViewerIconButton, ViewerSurface } from "../../components/viewer/ViewerSurface"
+import { useViewerMotion, ViewerIconButton, ViewerSurface } from "../../components/viewer/ViewerSurface"
 import { deriveLatestContextWindowSnapshot } from "../../lib/contextWindow"
+import { cn } from "../../lib/utils"
+import { viewerLevelBelow } from "../../lib/viewer-levels"
 import { snapshotDroppedFiles } from "../../lib/snapshotDroppedFiles"
 import { useAppSettingsStore } from "../../stores/appSettingsStore"
 import { useChatExists, useNavbarRepoLabel, useSidebarReady } from "../../stores/sidebarStore"
 import { useTerminalPreferencesStore } from "../../stores/terminalPreferencesStore"
-import { getChatViewer, openViewer, useViewerStore, type ViewerItem } from "../../stores/viewerStore"
+import { getChatViewer, useViewerStore, type ViewerItem } from "../../stores/viewerStore"
 import type { KannaState } from "../useKannaState"
 import { useChatSession } from "../useChatSession"
 import { useOpenChat } from "../useOpenChat"
@@ -31,6 +35,7 @@ import { createToolPayloadStore } from "./toolPayloadStore"
 import type { TranscriptJumpRequest } from "./transcriptScrollAnchors"
 import { useTranscriptPaddingBottom } from "./useTranscriptPaddingBottom"
 import { hasFileDragTypes, sameContextWindowSnapshot } from "./utils"
+import { countCascadingSubchats } from "../../../shared/stop-turn"
 
 type ChatViewerItem = Extract<ViewerItem, { kind: "chat" }>
 
@@ -123,22 +128,19 @@ export const ChatPreview = memo(function ChatPreview({ item, context, onClose }:
     onOpenChat: (id) => openChat(id, { from: "preview" }),
   } : null), [openChat, pageActions])
 
-  // A chat picked from the graph goes back to the graph: it is the first
-  // thing on the trail, before any chat.
-  const backGraphChatId = item.graph ?? null
-  const handleBack = useCallback(() => {
-    if (!backChatId) {
-      if (backGraphChatId) openViewer({ kind: "graph", chatId: backGraphChatId })
-      return
-    }
-    const back = item.back?.slice(0, -1) ?? []
-    openViewer({
-      kind: "chat",
-      chatId: backChatId,
-      ...(back.length > 0 ? { back } : {}),
-      ...(backGraphChatId ? { graph: backGraphChatId } : {}),
-    })
-  }, [backChatId, backGraphChatId, item.back])
+  // What Back goes to, which the pane's levels say (`viewerLevelBelow`): the
+  // chat this one was stepped to from, the delegator's pane it was picked
+  // from, or that pane under everything on a delegator's page.
+  // Nothing, for a chat opened from an ordinary chat's transcript, which has
+  // only a Close.
+  const floor = useViewerStore((store) => store.floor)
+  const below = viewerLevelBelow({ item }, floor)
+  const backLabel = below === "closed"
+    ? null
+    : below.item.kind === "chat"
+      ? (backThread ? `Back to ${backThread.title}` : "Back")
+      : "Back to delegated chats"
+  const handleBack = useViewerStore((store) => store.stepBack)
   const handleOpenInTab = useCallback(() => openChat(chatId, { target: "tab" }), [chatId, openChat])
 
   const title = thread?.title ?? "Chat"
@@ -162,11 +164,8 @@ export const ChatPreview = memo(function ChatPreview({ item, context, onClose }:
       icon={statusDot ?? <MessageCircle />}
       title={title}
       subtitle={thread?.archived ? "Archived" : parentThread ? `Sub-chat of ${parentThread.title}` : undefined}
-      leading={backChatId || backGraphChatId ? (
-        <ViewerIconButton
-          label={backChatId ? (backThread ? `Back to ${backThread.title}` : "Back") : "Back to graph"}
-          onClick={handleBack}
-        >
+      leading={backLabel ? (
+        <ViewerIconButton label={backLabel} onClick={handleBack}>
           <ArrowLeft />
         </ViewerIconButton>
       ) : undefined}
@@ -201,6 +200,13 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
   const projectRepoLabel = useNavbarRepoLabel(projectId, projectPath ?? undefined)
   const editorPreset = useTerminalPreferencesStore((store) => store.editorPreset)
   const editorCommandTemplate = useTerminalPreferencesStore((store) => store.editorCommandTemplate)
+
+  // Whether the transcript has something to show: rows, or the server's word
+  // that there are none. And whether its arrival fades (`ViewerMotion`): as
+  // it was when this chat was opened, and not for one opened from the keyboard.
+  const transcriptReady = session.messages.length > 0 || session.chatSnapshot !== null
+  const motion = useViewerMotion()
+  const [fadesIn] = useState(motion.bodyEnters || motion.cardEnters)
 
   // Tells the background follower this chat has a full-rate subscription.
   useEffect(() => useViewerStore.getState().holdLiveChat(chatId), [chatId])
@@ -246,7 +252,15 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
     async (entryId: string) => await socket.command<string | null>({ type: "chat.getEntryDebugRaw", chatId, entryId }),
     [chatId, socket],
   )
-  const transcriptRenderOptions = useMemo(() => ({ loadEntryDebugRaw }), [loadEntryDebugRaw])
+  const submitSecrets = useCallback<SubmitSecrets>(
+    async (toolUseId, answer) => await socket.command<RequestSecretsToolResult>({ type: "secrets.submit", chatId, toolUseId, ...answer }),
+    [chatId, socket],
+  )
+  const loadBackend = useCallback(() => loadSecretBackend(socket, (command) => socket.command<SecretsListResult>(command)), [socket])
+  const transcriptRenderOptions = useMemo(
+    () => ({ loadEntryDebugRaw, submitSecrets, loadSecretBackend: loadBackend }),
+    [loadEntryDebugRaw, submitSecrets, loadBackend],
+  )
   const toolPayloadStore = useMemo(
     () => createToolPayloadStore(async (entryIds) => (
       await socket.command<TranscriptEntry[]>({ type: "chat.getToolEntries", chatId, entryIds }) ?? []
@@ -281,7 +295,8 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
     onEdit: handleEditSchedule,
   }), [chatId, handleEditSchedule, session.runtime?.schedules])
 
-  const handleCancel = useCallback(() => { void session.handleCancel() }, [session.handleCancel])
+  const handleCancel = useCallback((options?: { cascade?: boolean }) => { void session.handleCancel(options) }, [session.handleCancel])
+  const cascadingSubchats = countCascadingSubchats(session.runtime?.subagents)
   const handleListSkills = useCallback(
     (skillProvider: AgentProvider) => socket.command<ChatSkillsSnapshot>({
       type: "chat.listSkills",
@@ -309,7 +324,18 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
   return (
     <ChatSchedulesProvider value={chatSchedules}>
       <div ref={cardRef} className="relative flex h-full min-h-0 flex-col overflow-hidden" onDragOver={handleDragOver} onDrop={handleDrop}>
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          // The transcript is drawn once there is one to draw. Until then the
+          // card holds the composer and an empty column, which is the chat's
+          // skeleton; what must not happen is rows landing on it with a snap.
+          // A chat whose window was already held (most are) is ready on its
+          // first render and has nothing to fade from.
+          data-ready={transcriptReady || undefined}
+          className={cn(
+            "relative flex min-h-0 flex-1 flex-col overflow-hidden opacity-0 data-[ready]:opacity-100",
+            fadesIn && "transition-opacity duration-150 ease-snappy motion-reduce:transition-none",
+          )}
+        >
           <TranscriptRenderOptionsProvider value={transcriptRenderOptions}>
           <ToolPayloadProvider store={toolPayloadStore}>
           <ChatTranscriptViewport
@@ -322,6 +348,7 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
             latestToolIds={session.latestToolIds}
             isProcessing={session.isProcessing}
             runtimeStatus={session.runtimeStatus}
+            queuePaused={Boolean(session.runtime?.queuePaused)}
             isDraining={session.isDraining}
             commandError={session.commandError}
             onStopDraining={session.handleStopDraining}
@@ -341,6 +368,8 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
             onJumpRequestHandled={onJumpRequestHandled}
             hasOlderMessages={session.hasOlderMessages}
             transcriptOutline={session.transcriptOutline}
+            turnFolds={session.turnFolds}
+            forkBoundary={session.forkBoundary}
             onLoadOlderMessages={session.loadOlderMessages}
             isLoadingOlderMessages={session.isLoadingOlderMessages}
             scrollToBottom={scrollToTranscriptEnd}
@@ -364,6 +393,7 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
           hasSelectedProject
           runtimeStatus={session.runtimeStatus}
           canCancel={session.canCancel}
+          cascadingSubchats={cascadingSubchats}
           projectId={projectId}
           projectPath={projectPath}
           projectRepoLabel={projectRepoLabel}
@@ -377,6 +407,8 @@ function ChatPreviewSession({ chatId, title, projectId: sidebarProjectId, projec
           onListSkills={handleListSkills}
           placeholder={`Message ${title}`}
           secondary
+          oldestQueuedMessageId={session.queuedMessages[0]?.id ?? null}
+          onSendQueuedNow={session.handleSteerQueuedMessage}
         />
       </div>
     </ChatSchedulesProvider>
