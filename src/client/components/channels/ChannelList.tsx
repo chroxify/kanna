@@ -3,7 +3,7 @@ import { ChevronDown, SquarePen } from "lucide-react"
 import type { SidebarProjectGroup } from "../../../shared/types"
 import { computeChannelSections, getChannelPeekGroups, type ChannelPeekGroup } from "../../lib/channel-sections"
 import { getThreadDetailLabel } from "../../lib/thread-detail-label"
-import { isSubChat, isUnreadForUser, type SidebarThread } from "../../lib/thread-sections"
+import { isUnreadForUser, type SidebarThread } from "../../lib/thread-sections"
 import { isBackgroundOpenClick } from "../../lib/background-open"
 import { getPathBasename } from "../../lib/formatters"
 import { cn, normalizeChatId } from "../../lib/utils"
@@ -43,7 +43,10 @@ export type RenderChatHoverCard = (
  * the pencil for an unsent draft included. Its own component for that: the
  * draft is this browser's, read through a hook, one chat at a time.
  */
-function PeekChatContent({ thread, nowMs }: { thread: SidebarThread; nowMs: number }) {
+function PeekChatContent({ thread, nowMs }: {
+  thread: SidebarThread
+  nowMs: number
+}) {
   const hasDraft = useChatHasDraft(thread.chatId)
   return (
     <ThreadRowContent
@@ -76,7 +79,7 @@ function ChannelPeek({
   onClose: () => void
   renderChatMenu: RenderChatMenu
   group: SidebarProjectGroup
-  /** Pinned is opened up: the click that holds the menu asked for the rest of it. */
+  /** Pinned is opened up: "Show more", which holds the menu, asked for the rest of it. */
   pinned: boolean
   activeChatId: string | null
   nowMs: number
@@ -169,7 +172,8 @@ function ChannelPeek({
           </div>
         ))}
         {/* A row like the others, so it sits in their rhythm and takes their
-            hover. Clicking the channel does the same thing. */}
+            hover. The only way to the rest of the chats from here: a click on
+            the channel starts a new chat. */}
         {canShowMore ? (
           <button type="button" onClick={onShowMore} className="group/peek block w-full py-px text-left">
             <span className="flex w-full items-center gap-2.5 rounded-lg border border-border/0 px-2 py-1.5 text-sm text-muted-foreground transition-colors group-hover/peek:border-border group-hover/peek:bg-muted">
@@ -190,6 +194,13 @@ function ChannelPeek({
 export interface ChannelActions {
   editorLabel: string
   onCreateChat: (projectId: string) => void
+  /**
+   * What a click on the channel itself does: the chat in it last viewed
+   * here, and failing that its new chat page, which is the one already
+   * being written if it has one (`resolveProjectNewChat`). `onCreateChat` is for what says
+   * New Chat, and makes one every time.
+   */
+  onOpenNewChat: (projectId: string) => void
   onRenameProject: (projectId: string, sidebarTitle: string | undefined, realTitle: string) => void
   onCopyPath: (localPath: string) => void
   onOpenExternalPath: (action: "open_finder" | "open_editor", localPath: string) => void
@@ -209,9 +220,25 @@ interface ChannelRowProps {
   onSelect: (projectId: string) => void
 }
 
+/** The right end of a channel row: its count of chats that want you. */
+export function ChannelRowTrailing({ attentionCount }: { attentionCount: number }) {
+  if (attentionCount === 0) return null
+  // Neutral: the mark on the left carries the colour. A tint of the text
+  // colour rather than `bg-muted`, which is the selected row's own
+  // background and would hide the badge there.
+  return (
+    <span
+      data-channel-badge
+      className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-[5px] bg-foreground/10 px-1 text-[11px] font-bold leading-none text-foreground"
+    >
+      {attentionCount}
+    </span>
+  )
+}
+
 /**
- * A project as a channel: its mark, its name, and a count of the chats that
- * want you (unread, or waiting on an answer). The mark is the project's icon
+ * A project as a channel: its mark, its name, and a count of the chats
+ * that want you (unread, or waiting on an answer). The mark is the project's icon
  * while every chat in it is idle and read, and otherwise the status glyph of
  * its most pressing chat, in the icon's slot so the name never shifts. Bold
  * means something in it is unread, as a Slack channel's is.
@@ -220,10 +247,9 @@ interface ChannelRowProps {
  * and finds the row under the pointer by `CHANNEL_ROW_ATTRIBUTE`.
  */
 const ChannelRow = memo(function ChannelRow({ group, active, menuPinned, pinned, actions, onSelect }: ChannelRowProps) {
-  // A sub-chat finishing is its parent's news, not the channel's, so its
-  // unread mark is not counted. One that stops to ask you something still is.
-  // Nor is the mark of a chat still working, which the window's title and
-  // the notifications leave out for the same reason (`isUnreadForUser`).
+  // The mark of a chat still working is not counted, which the window's
+  // title and the notifications leave out for the same reason
+  // (`isUnreadForUser`). A hidden sub-chat that stops to ask you something is.
   const unread = group.chats.some(isUnreadForUser)
   // Chats that want you: unread, or waiting on an answer. One chat counts
   // once even when it is both.
@@ -233,7 +259,7 @@ const ChannelRow = memo(function ChannelRow({ group, active, menuPinned, pinned,
   // subagent, then unread.
   const leadChat = group.chats.find((chat) => chat.status === "running" || chat.status === "starting")
     ?? group.chats.find((chat) => chat.status === "waiting_for_user")
-    ?? group.chats.find((chat) => chat.status === "waiting_on_subagent" && !isSubChat(chat))
+    ?? group.chats.find((chat) => chat.status === "waiting_on_subagent" && !chat.hidden)
     ?? group.chats.find(isUnreadForUser)
   const statusMark = leadChat ? renderChatStatusDot(leadChat) : null
 
@@ -257,7 +283,6 @@ const ChannelRow = memo(function ChannelRow({ group, active, menuPinned, pinned,
           {...{ [CHANNEL_ROW_ATTRIBUTE]: group.groupKey }}
           onClick={() => onSelect(group.groupKey)}
           aria-current={active ? "page" : undefined}
-          aria-expanded={menuPinned}
           // The button is the hover target and the box inside it is what
           // highlights. Buttons touch, so the pointer passes from one channel
           // to the next without ever being over neither; the 2px between
@@ -282,14 +307,7 @@ const ChannelRow = memo(function ChannelRow({ group, active, menuPinned, pinned,
               {statusMark ?? <ProjectIcon name={group.title} iconUrl={group.iconUrl} />}
             </span>
             <span className="min-w-0 flex-1 truncate">{group.title}</span>
-            {/* Neutral: the mark on the left carries the colour. A tint of the
-                text colour rather than `bg-muted`, which is the selected row's
-                own background and would hide the badge there. */}
-            {attentionCount > 0 ? (
-              <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-[5px] bg-foreground/10 px-1 text-[11px] font-bold leading-none text-foreground">
-                {attentionCount}
-              </span>
-            ) : null}
+            <ChannelRowTrailing attentionCount={attentionCount} />
           </span>
         </button>
     </ProjectSectionMenu>
@@ -336,18 +354,25 @@ export function ChannelList({
   renderChatHoverCard: RenderChatHoverCard
 }) {
   const listRef = useRef<HTMLDivElement>(null)
-  // The channel whose menu is pinned open, showing all of its chats. A click
-  // on the channel pins it (and a second unpins it), as does its menu's "Show
-  // more"; a click elsewhere, Escape, or picking a chat lets it go. See
-  // `ListHoverCard` on pinning.
+  // The channel whose menu is pinned open, showing all of its chats. Its
+  // menu's "Show more" pins it; a click elsewhere, Escape, picking a chat or
+  // clicking a channel lets it go. See `ListHoverCard` on pinning.
   const [pinnedChannelId, setPinnedChannelId] = useState<string | null>(null)
   const unpinChannel = useCallback(() => setPinnedChannelId(null), [])
-  const togglePinnedChannel = useCallback((projectId: string) => {
-    setPinnedChannelId((current) => (current === projectId ? null : projectId))
-  }, [])
-  // Without hover there is no menu to pin, so a tap opens the channel itself
-  // (`onSelect`): the only way to its chats on touch.
-  const handleSelect = opensAsPage ? onSelect : togglePinnedChannel
+  // A click on a channel goes back to its chat last viewed here, or to its
+  // new chat page. The menu is for reaching any other chat already there,
+  // and hovering is enough to get it.
+  //
+  // Not by New Chat's route, which makes a chat every time: clicking away
+  // from a new chat and clicking the channel again comes back to what was
+  // being written there. New Chat in the menu still starts a fresh one.
+  const startChat = useCallback((projectId: string) => {
+    unpinChannel()
+    actions.onOpenNewChat(projectId)
+  }, [actions, unpinChannel])
+  // Without hover there is no menu, so a tap opens the channel itself
+  // (`onSelect`): the only way to its chats on touch. New Chat is on that page.
+  const handleSelect = opensAsPage ? onSelect : startChat
   // Browser-local inputs to the sections; see `ThreadSections`.
   const draftStartTimes = useDraftStartTimes()
   const pendingSends = usePendingSendTimes()
@@ -397,8 +422,6 @@ export function ChannelList({
         containerRef={listRef}
         rowAttribute={CHANNEL_ROW_ATTRIBUTE}
         side="right"
-        // Clicking a channel pins its menu; it must not also close it.
-        keepOpenOnRowClick
         pinnedKey={pinnedChannelId}
         onUnpin={unpinChannel}
         // A submenu of the sidebar more than a card about a row, so it is

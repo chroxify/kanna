@@ -6,7 +6,6 @@ import {
   isCodexReasoningEffort,
   isGrokReasoningEffort,
   isPiReasoningEffort,
-  normalizeClaudeContextWindow,
   normalizeClaudeFastMode,
   normalizeClaudeModelId,
   normalizeCodexModelId,
@@ -41,7 +40,6 @@ import {
  */
 export type ProviderModelOptionsInput = {
   reasoningEffort?: unknown
-  contextWindow?: unknown
   fastMode?: unknown
 }
 
@@ -65,8 +63,8 @@ function modelIdFromInput(value?: ProviderPreferenceInput): string | undefined {
 }
 
 // Model options are normalized *for a model id*: the same raw options mean
-// different things on different models (Claude's "max" effort, the 200k/1m
-// window, fast-mode support, each Codex model's own effort list). Splitting
+// different things on different models (Claude's "max" effort,
+// fast-mode support, each Codex model's own effort list). Splitting
 // this out of the preference normalizers lets the per-model defaults map reuse
 // exactly the same clamps, keyed by its own model id rather than the
 // provider's default one.
@@ -85,7 +83,6 @@ export function normalizeClaudeModelOptions(
 
   return {
     reasoningEffort: !supportsClaudeMaxReasoningEffort(model) && normalizedEffort === "max" ? "high" : normalizedEffort,
-    contextWindow: normalizeClaudeContextWindow(model, value?.contextWindow),
     fastMode: normalizeClaudeFastMode(model, value?.fastMode),
   }
 }

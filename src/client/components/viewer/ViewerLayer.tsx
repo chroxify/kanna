@@ -1,12 +1,16 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type Ref } from "react"
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react"
 import { PANE_CLOSE_MS, prefersReducedMotion } from "../../app/paneAnimation"
 import type { ChatViewerState } from "../../stores/rightSidebarStore"
-import { isChatTrailItem, useChatViewer, useViewerStore, type ViewerItem } from "../../stores/viewerStore"
+import { isChatTrailItem, useChatViewer, useViewerStore, type ViewerAttachment, type ViewerItem } from "../../stores/viewerStore"
 import type { DiffViewerContext } from "../chat-ui/git/DiffViewer"
 import type { ChatPreviewContext } from "../../app/ChatPage/ChatPreview"
 import { OpenLocalLinkProvider, type OpenLocalLinkTarget } from "../messages/shared"
 import { cn } from "../../lib/utils"
-import { ViewerPlacementProvider, type ViewerPlacement } from "./ViewerSurface"
+import { viewerLevelBelow } from "../../lib/viewer-levels"
+import { viewerCardEnters, viewerPaneState, type ViewerPaneState } from "../../lib/viewer-split"
+import { attachmentStepMotion, clearGhosts, isHeldKeyRepeat, leaveAsGhost, playNudge, type AttachmentStepMotion } from "./attachmentMotion"
+import { attachmentNavigation } from "./attachmentSequence"
+import { ViewerCardPlaceholder, ViewerFloorProvider, ViewerMotionProvider, ViewerPlacementProvider, type ViewerFloorState, type ViewerMotion, type ViewerPlacement } from "./ViewerSurface"
 
 // Each view loads with its first use: the diff renderer (shiki grammars),
 // recharts and the markdown/table views are none of them first paint.
@@ -18,8 +22,8 @@ const FileViewer = lazy(() => import("./FileViewer").then((m) => ({ default: m.F
 // Its parts are the chat page's own, already loaded there. Lazy all the same:
 // the export viewer mounts this layer too, and never shows a chat.
 const ChatPreview = lazy(() => import("../../app/ChatPage/ChatPreview").then((m) => ({ default: m.ChatPreview })))
-// React Flow comes with it, and only a page that can preview a chat shows one.
-const GraphViewer = lazy(() => import("../../app/ChatGraph/GraphViewer").then((m) => ({ default: m.GraphViewer })))
+// Only a page that can preview a chat shows one.
+const DelegatedList = lazy(() => import("../../app/ChatPage/DelegatedList").then((m) => ({ default: m.DelegatedList })))
 
 /**
  * Whether the viewer has something to show on a page that knows this project
@@ -38,7 +42,8 @@ function showsOn(item: ViewerItem | null, projectId: string | null | undefined) 
  * transcript, composer, terminal) when expanded or on a phone; the export
  * viewer over the whole page. It covers what it's placed in with the page
  * background, so nothing behind shows through, and sets the card 8px in, the
- * widget column's gutter.
+ * widget column's gutter. Not at the bottom where the page has a pane for
+ * it: there the card runs off the bottom edge (see `ViewerSurface`).
  *
  * `diff` is what the page knows about the working tree; a page without one
  * (the export viewer) never opens a diff or a project file. `onOpenLocalLink`
@@ -46,10 +51,13 @@ function showsOn(item: ViewerItem | null, projectId: string | null | undefined) 
  * transcript's do. `placement` is given where the page has a pane for it.
  * `chat` is what the page knows about talking to a chat; a page without it
  * never previews one, and a chat clicked there is navigated to.
+ * `attachments` is the chat's attachments in order (`chatAttachmentSequence`),
+ * for an attachment's card to step through.
  */
-export function ViewerLayer({ diff, chat, className, onOpenLocalLink, placement, presented, layerRef }: {
+export function ViewerLayer({ diff, chat, attachments, className, onOpenLocalLink, placement, presented, layerRef }: {
   diff?: DiffViewerContext
   chat?: ChatPreviewContext
+  attachments?: readonly ViewerAttachment[]
   className?: string
   onOpenLocalLink?: (target: OpenLocalLinkTarget) => void
   placement?: ViewerPlacement
@@ -65,8 +73,90 @@ export function ViewerLayer({ diff, chat, className, onOpenLocalLink, placement,
   // Counted while mounted, shown or not: it is what tells `useOpenChat` that
   // a chat clicked on this page has a previewer to open in.
   const canShowChat = Boolean(chat)
+  // In a pane with a floor (a delegator's page) what the views are handed
+  // as Close is Escape's step back a level, and their card draws a Back
+  // arrow beside an X that shuts the pane (`ViewerSurface`).
+  const floor = useViewerStore((store) => store.floor)
+  const viewer = presented ? presented.viewer : live
+  const stepBack = useViewerStore((store) => store.stepBack)
+  const shut = useViewerStore((store) => store.shut)
+  const below = floor && viewer ? viewerLevelBelow(viewer, floor) : null
+  const hasBack = below !== null && below !== "closed"
+  const backKind = hasBack ? below.item.kind : null
+  const floorState = useMemo<ViewerFloorState | null>(() => (floor ? {
+    onBack: hasBack ? stepBack : null,
+    backLabel: backKind === "chat" ? "Back to chat" : "Back to delegated chats",
+    onShut: shut,
+  } : null), [backKind, floor, hasBack, shut, stepBack])
   useEffect(() => (canShowChat ? useViewerStore.getState().registerChatPreviewHost() : undefined), [canShowChat])
-  if (!item || !showsOn(item, diff?.projectId) || (isChatTrailItem(item) && !chat)) return null
+  // A page that previews chats will be asked for one, and for a delegator's
+  // list: fetched ahead, in a quiet moment, so the first of each opens into
+  // the pane as it stands and not after a beat of empty card.
+  useEffect(() => {
+    if (!canShowChat) return
+    const timer = window.setTimeout(() => {
+      void import("../../app/ChatPage/ChatPreview")
+      void import("../../app/ChatPage/DelegatedList")
+    }, 1500)
+    return () => window.clearTimeout(timer)
+  }, [canShowChat])
+
+  // What a card mounting now animates (`ViewerMotion`): its entrance when
+  // the pane is opening, and otherwise nothing but a fade of its body. Each
+  // kind of content is its own card, so "the pane was already open" is known
+  // only here. `was` is the pane as of the last commit, held in state so
+  // that catching it up renders again: the card mounted by the commit that
+  // opens the pane enters, and one mounted any time after (other content,
+  // or its code arriving, which re-renders nothing above it) is told the
+  // pane is open.
+  const shown = item !== null && showsOn(item, diff?.projectId) && !(isChatTrailItem(item) && !chat)
+  const paneState = viewerPaneState(shown, viewer?.expanded ?? false)
+  const [was, setWas] = useState<ViewerPaneState>("closed")
+  const cardEnters = viewerCardEnters(was, paneState)
+  useLayoutEffect(() => {
+    setWas(paneState)
+  }, [paneState])
+  const changedByKey = useViewerStore((store) => store.changedByKey)
+  const replace = useViewerStore((store) => store.replace)
+  const currentAttachment = item?.kind === "attachment" ? item.attachment : null
+
+  // A step through the chat's attachments (`attachmentMotion`): the body
+  // that's leaving is copied into `ghostHostRef` to slide out, and the card
+  // mounted for the next one is told, through `motion`, which way to slide
+  // in. Kept by the attachment it was for, so only that card's mount plays it.
+  const ghostHostRef = useRef<HTMLDivElement | null>(null)
+  const stepRef = useRef<{ url: string; motion: Extract<AttachmentStepMotion, { kind: "slide" | "fade" }> } | null>(null)
+  const step = stepRef.current && stepRef.current.url === currentAttachment?.url ? stepRef.current.motion : null
+  useLayoutEffect(() => {
+    stepRef.current = null
+  }, [currentAttachment?.url])
+  const motion = useMemo<ViewerMotion>(
+    () => ({ cardEnters, bodyEnters: !cardEnters && !changedByKey, step }),
+    [cardEnters, changedByKey, step],
+  )
+  const navigation = useMemo(() => {
+    if (!currentAttachment || !attachments) return undefined
+    const currentBody = () => ghostHostRef.current?.parentElement?.querySelector<HTMLElement>("[data-viewer-body]") ?? null
+    return attachmentNavigation(
+      attachments,
+      currentAttachment,
+      (attachment, direction) => {
+        const plan = attachmentStepMotion({ direction, blocked: false, repeat: isHeldKeyRepeat(), reducedMotion: prefersReducedMotion() })
+        const host = ghostHostRef.current
+        const body = currentBody()
+        if (host && plan.kind === "instant") clearGhosts(host)
+        if (host && body && plan.kind === "slide") leaveAsGhost(body, host, direction)
+        stepRef.current = plan.kind === "slide" || plan.kind === "fade" ? { url: attachment.url, motion: plan } : null
+        replace({ kind: "attachment", attachment })
+      },
+      (direction) => {
+        const plan = attachmentStepMotion({ direction, blocked: true, repeat: isHeldKeyRepeat(), reducedMotion: prefersReducedMotion() })
+        const body = currentBody()
+        if (body && plan.kind === "nudge") playNudge(body, plan.offsetPx)
+      },
+    )
+  }, [attachments, currentAttachment, replace])
+  if (!item || !shown) return null
   // In a pane, the pane closes around it. Over the chat it leaves the way it
   // came, faded and a touch small, quicker than it came.
   const overlayExit = exiting && !(placement && !placement.expanded)
@@ -77,13 +167,16 @@ export function ViewerLayer({ diff, chat, className, onOpenLocalLink, placement,
       inert={exiting || undefined}
       className={cn(
         "absolute inset-0 z-30 bg-background p-2",
+        placement && "pb-0",
         overlayExit && "opacity-0 transition-opacity duration-150 ease-snappy motion-safe:[&_[data-viewer-surface]]:scale-[0.98]",
         className,
       )}
     >
       <ViewerPlacementProvider value={placement ?? null}>
+      <ViewerFloorProvider value={floorState}>
+      <ViewerMotionProvider value={motion}>
       <OpenLocalLinkProvider onOpenLocalLink={onOpenLocalLink}>
-        <Suspense fallback={null}>
+        <Suspense fallback={<ViewerCardPlaceholder />}>
           {item.kind === "diff" && diff ? (
             <DiffViewer
               projectId={item.projectId}
@@ -93,7 +186,9 @@ export function ViewerLayer({ diff, chat, className, onOpenLocalLink, placement,
               onClose={close}
             />
           ) : item.kind === "attachment" ? (
-            <AttachmentViewer attachment={item.attachment} onClose={close} />
+            // Keyed so each attachment starts over: its own scroll, its own
+            // Preview/Original, and a zip's opened entry left behind with it.
+            <AttachmentViewer key={item.attachment.url} attachment={item.attachment} onClose={close} navigation={navigation} />
           ) : item.kind === "file" && diff ? (
             // Keyed so a new file or line starts over: its own view, its own jump.
             <FileViewer key={`${item.path}:${item.line ?? ""}`} projectId={item.projectId} path={item.path} line={item.line} context={diff} onClose={close} />
@@ -101,16 +196,18 @@ export function ViewerLayer({ diff, chat, className, onOpenLocalLink, placement,
             <ChartFullView payload={item.payload} onClose={close} />
           ) : item.kind === "visualization" ? (
             <VisualizationFullView key={item.artifact.url} artifact={item.artifact} onClose={close} />
-          ) : (item.kind === "graph" || (item.kind === "chat" && item.graph)) && chat ? (
-            // The graph, and a chat picked from it: one view for both, so the
-            // graph stays where it was under the chat and Back finds it there.
-            <GraphViewer item={item} context={chat} onClose={close} />
           ) : item.kind === "chat" && chat ? (
             <ChatPreview item={item} context={chat} onClose={close} />
+          ) : item.kind === "delegated" ? (
+            <DelegatedList item={item} onClose={close} />
           ) : null}
         </Suspense>
       </OpenLocalLinkProvider>
+      </ViewerMotionProvider>
+      </ViewerFloorProvider>
       </ViewerPlacementProvider>
+      {/* Where a stepped-from attachment's copy slides out, over the card. React puts nothing here. */}
+      <div ref={ghostHostRef} aria-hidden inert className="pointer-events-none absolute inset-0 z-10" />
     </div>
   )
 }
