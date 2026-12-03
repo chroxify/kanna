@@ -45,8 +45,9 @@ export const CHAT_TAB_GROUPS_COLLAPSED_STORAGE_KEY = "kanna:chat-tab-groups-coll
 /** localStorage: JSON map of sidebar list to whether its Pinned section is expanded, once you have toggled it. */
 export const SIDEBAR_PINNED_EXPANDED_STORAGE_KEY = "kanna:sidebar-pinned-expanded"
 
-/** localStorage: the same for its Delegators section. */
-export const SIDEBAR_DELEGATORS_EXPANDED_STORAGE_KEY = "kanna:sidebar-delegators-expanded"
+
+/** localStorage: JSON map of project id to the chats viewed in it, most recent first. See lib/lastViewedChats.ts. */
+export const LAST_VIEWED_CHATS_STORAGE_KEY = "kanna:last-viewed-chats"
 
 /** localStorage: focus mode is on, so the sidebar shows only the open chat's project. */
 export const SIDEBAR_FOCUS_MODE_STORAGE_KEY = "kanna:sidebar-focus-mode"
@@ -66,3 +67,9 @@ export const LEGACY_SETUP_COMPLETED_STORAGE_KEY = "kanna:setup-completed"
 
 /** localStorage (legacy): the setup wizard was dismissed ("Set up later"). */
 export const LEGACY_SETUP_DISMISSED_STORAGE_KEY = "kanna:setup-dismissed"
+
+/**
+ * localStorage: the turn folds opened or closed by hand in this browser, by
+ * chat and fold, with when. See lib/turn-fold-state.ts.
+ */
+export const TURN_FOLDS_STORAGE_KEY = "kanna:turn-folds"

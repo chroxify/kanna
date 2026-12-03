@@ -182,7 +182,9 @@ function useAppAuthState() {
     })
 
     if (!response.ok) {
-      setState({ status: "locked", error: "Incorrect password. Try again." })
+      // 429: too many wrong guesses from this address, and the server says how long to wait.
+      const waiting = response.status === 429 ? await response.json().then((body: { error?: unknown }) => body.error, () => null) : null
+      setState({ status: "locked", error: typeof waiting === "string" ? waiting : "Incorrect password. Try again." })
       return
     }
 
@@ -333,6 +335,14 @@ function KannaLayout() {
   const handleOpenChangelog = useCallback(() => {
     navigate("/settings/changelog")
   }, [navigate])
+  const handleDismissCloudSetup = useCallback(() => {
+    // handleWriteAppSettings applies the patch to the settings store before the
+    // round trip, so the row hides at once; on failure it re-reads the server's
+    // settings (which brings the row back) and rethrows.
+    void state.handleWriteAppSettings({ cloudSetupDismissed: true }).catch((error) => {
+      console.warn("[cloud] Could not save dismissing Kanna Cloud setup", error)
+    })
+  }, [state.handleWriteAppSettings])
   // Rendered inline rather than through a `useMemo`: `KannaSidebar` is memoized
   // and every prop below is now stable, so React skips it on its own. The memo
   // wrapper used to be defeated anyway — its dep list named the sidebar
@@ -341,12 +351,14 @@ function KannaLayout() {
     <KannaSidebar
       activeChatId={state.activeChatId}
       connectionStatus={state.connectionStatus}
+      connectionHealth={state.connectionHealth}
       ready={state.sidebarReady}
       collapsed={state.sidebarCollapsed}
       showMobileBackButton={showMobileBackButton}
       onCollapse={state.collapseSidebar}
       onExpand={state.expandSidebar}
       onCreateChat={handleSidebarCreateChat}
+      onOpenProjectNewChat={state.handleOpenProjectNewChat}
       onCompose={state.handleCompose}
       onForkChat={handleSidebarForkChat}
       currentProjectId={state.activeProjectId}
@@ -370,6 +382,7 @@ function KannaLayout() {
       editorLabel={state.editorLabel}
       updateSnapshot={state.updateSnapshot}
       onOpenChangelog={handleOpenChangelog}
+      onDismissCloudSetup={handleDismissCloudSetup}
     />
   )
 
@@ -521,9 +534,6 @@ export function App() {
             <Route path="/settings" element={<Navigate to="/settings/general" replace />} />
             <Route path="/settings/:sectionId" element={<Suspense fallback={null}><SettingsPage /></Suspense>} />
             <Route path="/chat/:chatId" element={<ChatPage />} />
-            {/* A chat and its sub-chats as a graph, in the chat page's shell.
-                Reached by URL only for now: nothing in the app links here. */}
-            <Route path="/graph/:chatId" element={<ChatPage view="graph" />} />
             {/* A project's chats as a page: the sidebar, focused on it (see
                 `routeProjectId` in KannaSidebar). What opening a channel
                 shows on a phone. Like `/`, the sidebar is the whole page

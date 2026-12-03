@@ -1,6 +1,6 @@
 import { useCallback } from "react"
 import { create } from "zustand"
-import { SIDEBAR_DELEGATORS_EXPANDED_STORAGE_KEY, SIDEBAR_PINNED_EXPANDED_STORAGE_KEY } from "../lib/storageKeys"
+import { SIDEBAR_PINNED_EXPANDED_STORAGE_KEY } from "../lib/storageKeys"
 
 /**
  * Which sidebar sections you have opened or folded, against their defaults.
@@ -12,11 +12,11 @@ import { SIDEBAR_DELEGATORS_EXPANDED_STORAGE_KEY, SIDEBAR_PINNED_EXPANDED_STORAG
  *
  * One set of overrides per list (`scope`), keyed by the section's stable key.
  *
- * In memory, so a reload starts from the defaults, except for Pinned and
- * Delegators, which are kept in this browser. The other sections are named
- * for what is in them today (a date, "Relevant"), and a fold that outlived
- * the day would hide tomorrow's chats under the same name. Those two are the
- * same thing every day, and folding one is a standing choice.
+ * In memory, so a reload starts from the defaults, except for Pinned, which
+ * is kept in this browser. The other sections are named for what is in them
+ * today (a date, "Relevant"), and a fold that outlived the day would hide
+ * tomorrow's chats under the same name. Pinned is the same thing every day,
+ * and folding it is a standing choice.
  */
 
 type SectionOverrides = Readonly<Record<string, boolean>>
@@ -30,12 +30,10 @@ const NO_OVERRIDES: SectionOverrides = {}
 
 /**
  * The sections whose fold is remembered across reloads, and where. One
- * storage key each, holding a map of list to expanded: Pinned's was there
- * first, in that shape, and a second key leaves it as it is.
+ * storage key each, holding a map of list to expanded.
  */
 const PERSISTED_SECTIONS: Readonly<Record<string, string>> = {
   pinned: SIDEBAR_PINNED_EXPANDED_STORAGE_KEY,
-  delegators: SIDEBAR_DELEGATORS_EXPANDED_STORAGE_KEY,
 }
 
 function readStoredOverrides(): Record<string, SectionOverrides> {
@@ -87,4 +85,14 @@ export function useSectionOverrides(scope: string) {
     [scope, setStoreExpanded]
   )
   return [overrides, setExpanded] as const
+}
+
+/** Folds or opens a list's section from outside a component: what its toggle does, for tests and commands. */
+export function setSectionExpanded(scope: string, sectionKey: string, expanded: boolean) {
+  useSidebarSectionStore.getState().setExpanded(scope, sectionKey, expanded)
+}
+
+/** A section's override as the store holds it now, or undefined for its default. */
+export function sectionExpanded(scope: string, sectionKey: string): boolean | undefined {
+  return useSidebarSectionStore.getState().overrides[scope]?.[sectionKey]
 }

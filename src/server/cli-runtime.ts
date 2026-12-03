@@ -9,6 +9,7 @@ import { repairBunGlobalManifest, type NightlyInstallResult } from "./nightly"
 import { PROD_SERVER_PORT } from "../shared/ports"
 import { CLI_SUPPRESS_OPEN_ONCE_ENV_VAR } from "./restart"
 import { logShareDetails, renderTerminalQr, startShareTunnel, type StartedShareTunnel } from "./share"
+import { ALLOW_HOST_FLAG, normalizeAllowedHost } from "./request-guard"
 import { probeExistingInstance, type ExistingInstance } from "./instance"
 import {
   claimInstance,
@@ -39,6 +40,14 @@ export interface CliOptions {
    * ingress can reach the server. Hook for future dev-box-only features.
    */
   directCloud: boolean
+  /** `--allow-host` values: names the server answers to (request-guard.ts). */
+  allowedHosts: string[]
+  /**
+   * `--allow-tunnel-hosts`: a Cloudflare tunnel this process does not run
+   * fronts the server (the dev script's `--share`), so its hostname is never
+   * learned here.
+   */
+  allowTunnelHosts: boolean
 }
 
 export interface CliUpdateOptions {
@@ -47,6 +56,8 @@ export interface CliUpdateOptions {
   installVersion: (packageName: string, version: string) => UpdateInstallAttemptResult
   /** Build main from source and install it globally (see server/nightly.ts). */
   installNightly?: () => Promise<NightlyInstallResult>
+  /** Fire-and-forget cloudflared update, run next to each update check. */
+  checkCloudflared?: () => void
   argv: string[]
   command: string
 }
@@ -79,17 +90,34 @@ export interface CliRuntimeDeps {
     trustProxy?: boolean
     cloud?: CloudRuntime | null
     allowCloudPairing?: boolean
-  }) => Promise<{ port: number; stop: () => Promise<void>; analytics?: AnalyticsReporter; state?: AttachedServer["state"] }>
+    tunnelHostUnknown?: boolean
+  }) => Promise<{
+    port: number
+    stop: () => Promise<void>
+    analytics?: AnalyticsReporter
+    state?: AttachedServer["state"]
+    allowHost?: (name: string) => void
+  }>
   fetchLatestVersion: (packageName: string, options?: { timeoutMs?: number }) => Promise<string>
   installVersion: (packageName: string, version: string) => UpdateInstallAttemptResult
   installNightly?: () => Promise<NightlyInstallResult>
+  /**
+   * Starts a background cloudflared update and returns at once
+   * (cloudflared-updater.ts). Fired beside the startup update check and
+   * passed on to the server's periodic one; never awaited.
+   */
+  startCloudflaredUpdate?: () => void
   openUrl: (url: string) => void
   /** Show the local URL in the Mac app; false when it isn't installed (see mac-app.ts). */
   openInMacApp?: (localUrl: string) => Promise<boolean>
   log: (message: string) => void
   warn: (message: string) => void
   renderShareQr?: (url: string) => Promise<string>
-  startShareTunnel?: (localUrl: string, shareMode: Exclude<ShareMode, false>) => Promise<StartedShareTunnel>
+  startShareTunnel?: (
+    localUrl: string,
+    shareMode: Exclude<ShareMode, false>,
+    options?: { onPublicUrl?: (url: string) => void },
+  ) => Promise<StartedShareTunnel>
   runPairCommandImpl?: typeof runPairCommand
   readCloudIdentityImpl?: (warn: (message: string) => void) => Promise<CloudIdentity | null>
   createCloudRuntimeImpl?: (identity: CloudIdentity) => CloudRuntime
@@ -155,6 +183,12 @@ Usage:
   ${CLI_COMMAND} stop          Stop the ${CLI_COMMAND} running on this machine (a terminal's, or the Mac app's)
   ${CLI_COMMAND} slim-transcripts
                        Rewrite stored transcripts without raw tool payloads (stop ${CLI_COMMAND} first)
+  ${CLI_COMMAND} secret exec KEY [KEY...] -- <command>
+                       Run <command> with this folder's project secrets as environment variables
+  ${CLI_COMMAND} secret list   Name the secrets saved for this folder's project (never their values)
+  ${CLI_COMMAND} tools list    Name every Kanna tool an agent has
+  ${CLI_COMMAND} <tool> [--parameter value ...]
+                       Run a Kanna tool from an agent's shell, as its chat; JSON out (<tool> --help)
 
 Options:
   --port <number>      Port to listen on (default: ${PROD_SERVER_PORT})
@@ -164,6 +198,9 @@ Options:
   --cloudflared <token>
                        Run a named Cloudflare tunnel from a token
   --password <secret>  Require a password before loading the app
+  --allow-host <name>  Also answer requests addressed to this hostname (a Tailscale or
+                       private DNS name, a reverse proxy's). Repeatable. localhost, IP
+                       addresses and this machine's own names are always answered
   --strict-port        Fail instead of trying another port
   --no-open            Don't open browser automatically
   --no-cloud           Skip bringing a paired machine online for this run
@@ -225,6 +262,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
   let strictPort = false
   let noCloud = false
   let directCloud = false
+  const allowedHosts: string[] = []
+  let allowTunnelHosts = false
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -285,6 +324,18 @@ export function parseArgs(argv: string[]): ParsedArgs {
       directCloud = true
       continue
     }
+    if (arg === ALLOW_HOST_FLAG) {
+      const next = argv[index + 1]
+      const name = next && !next.startsWith("-") ? normalizeAllowedHost(next) : null
+      if (!name) throw new Error(`${ALLOW_HOST_FLAG} needs a hostname, such as ${ALLOW_HOST_FLAG} my-mac.tailnet.ts.net`)
+      allowedHosts.push(name)
+      index += 1
+      continue
+    }
+    if (arg === "--allow-tunnel-hosts") {
+      allowTunnelHosts = true
+      continue
+    }
     if (arg === "--password") {
       const next = argv[index + 1]
       if (!next || next.startsWith("-")) throw new Error("Missing value for --password")
@@ -318,6 +369,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
       strictPort,
       noCloud,
       directCloud,
+      allowedHosts,
+      allowTunnelHosts,
     },
   }
 }
@@ -449,6 +502,10 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps): Promise<CliR
     return { kind: "exited", code: 1 }
   }
 
+  // Runs in parallel with the self-update check below and is not awaited. If
+  // that check restarts Kanna mid-download, the temp copy is abandoned and the
+  // new process tries again; the binary itself is never half-written.
+  deps.startCloudflaredUpdate?.()
   const shouldRestart = await maybeSelfUpdate(argv, deps)
   if (shouldRestart !== null) {
     return { kind: "restarting", reason: shouldRestart }
@@ -510,6 +567,11 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps): Promise<CliR
   const started = await deps.startServer({
     ...runOptions,
     trustProxy: isShareEnabled(runOptions.share) || cloudRuntime !== null,
+    // A quick tunnel's hostname is known once it is up, and is allowed then.
+    // A named tunnel's is the user's own: cloudflared reports it when it
+    // logs its config, and until it does the tunnel's requests are answered
+    // under whatever Host they name.
+    tunnelHostUnknown: runOptions.allowTunnelHosts || isTokenShareMode(runOptions.share),
     cloud: cloudRuntime,
     // Unpaired but cloud-capable: the sidebar can claim this machine in one
     // click and the server attaches the runtime without a restart.
@@ -520,6 +582,7 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps): Promise<CliR
       fetchLatestVersion: deps.fetchLatestVersion,
       installVersion: deps.installVersion,
       installNightly: deps.installNightly,
+      checkCloudflared: deps.startCloudflaredUpdate,
       argv,
       command: CLI_COMMAND,
     },
@@ -543,9 +606,14 @@ export async function runCli(argv: string[], deps: CliRuntimeDeps): Promise<CliR
 
   if (isShareEnabled(runOptions.share)) {
     try {
-      const shareTunnel = await (deps.startShareTunnel ?? ((localUrl, shareMode) => startShareTunnel(localUrl, shareMode, {
+      const shareTunnel = await (deps.startShareTunnel ?? ((localUrl, shareMode, options) => startShareTunnel(localUrl, shareMode, {
         log: (message) => deps.log(`${LOG_PREFIX} ${message}`),
-      })))(launchUrl, runOptions.share)
+      }, options)))(launchUrl, runOptions.share, {
+        // The server answers only to names it knows (request-guard.ts), and
+        // this is when it learns the tunnel's.
+        onPublicUrl: (publicUrl) => started.allowHost?.(publicUrl),
+      })
+      if (shareTunnel.publicUrl) started.allowHost?.(shareTunnel.publicUrl)
       shareTunnelStop = shareTunnel.stop
       if (shareTunnel.publicUrl) {
         await logShareDetails(deps.log, shareTunnel.publicUrl, launchUrl, deps.renderShareQr ?? renderTerminalQr)

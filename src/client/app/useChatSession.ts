@@ -4,6 +4,7 @@ import type { ChatSnapshot, HydratedTranscriptMessage, ProviderCatalogEntry, Tra
 import { DEFAULT_TRANSCRIPT_WINDOW_ASSISTANT_MESSAGES } from "../../shared/transcript-window"
 import { useAppDialog } from "../components/ui/app-dialog"
 import { processTranscriptMessages } from "../lib/parseTranscript"
+import { resolveForkBoundary } from "../lib/fork-boundary"
 import { useAppSettingsStore } from "../stores/appSettingsStore"
 import { findSidebarChat, useSidebarChatStatus } from "../stores/sidebarStore"
 import {
@@ -23,11 +24,13 @@ import {
   type OptimisticProcessingState,
   type OptimisticUserPrompt,
 } from "./kannaStateHelpers"
+import { visibleCommandError, type ConnectionHealth } from "./connectionHealth"
 import { foldChatSnapshot } from "./snapshotEquality"
 import type { KannaSocket } from "./socket"
 import { useChatCommands } from "./useChatCommands"
 import { useChatReadAnchor } from "./useChatReadAnchor"
 import { useSendMessage } from "./useSendMessage"
+import { useTakeUpNextRun } from "../hooks/useComposer"
 
 const EMPTY_TRANSCRIPT_ENTRIES: TranscriptEntry[] = []
 const EMPTY_OUTLINE: TranscriptOutlineEntry[] = []
@@ -77,6 +80,8 @@ export function useChatSession({ socket, chatId, fallbackProviders }: {
   )
   const [chatReady, setChatReady] = useState(false)
   const [commandError, setCommandError] = useState<string | null>(null)
+  const [connectionHealth, setConnectionHealth] = useState<ConnectionHealth>("connecting")
+  useEffect(() => socket.onHealth(setConnectionHealth), [socket])
   const [optimisticUserPrompts, setOptimisticUserPrompts] = useState<OptimisticUserPrompt[]>([])
   const [optimisticProcessing, setOptimisticProcessing] = useState<OptimisticProcessingState | null>(null)
   const [isLoadingOlderMessages, setIsLoadingOlderMessages] = useState(false)
@@ -200,6 +205,11 @@ export function useChatSession({ socket, chatId, fallbackProviders }: {
   const latestToolIds = useMemo(() => getLatestToolIds(messages), [messages])
 
   const runtime = snapshot?.runtime ?? null
+  useTakeUpNextRun(runtime)
+  const forkBoundary = useMemo(
+    () => (snapshot ? resolveForkBoundary(snapshot.runtime.forkedFrom, snapshot.messages, snapshot.startIndex, messages) : null),
+    [snapshot, messages],
+  )
   const optimisticRuntimeStatus = optimisticProcessing && (!runtime || hasNoTurnStatus(runtime.status)) ? "starting" : null
   // Until the chat's own snapshot lands, the sidebar's word for it.
   const sidebarStatus = useSidebarChatStatus(chatId)
@@ -304,11 +314,13 @@ export function useChatSession({ socket, chatId, fallbackProviders }: {
     isProcessing,
     canCancel: canCancelStatus(runtimeStatus ?? undefined),
     isDraining: runtime?.isDraining ?? false,
-    commandError,
+    commandError: visibleCommandError(commandError, connectionHealth),
     readAnchorState,
     reportReadAnchor,
     hasOlderMessages: (snapshot?.startIndex ?? (cachedTranscript?.chatId === chatId ? cachedTranscript.startIndex : 0)) > 0,
     transcriptOutline: snapshot?.outline ?? EMPTY_OUTLINE,
+    turnFolds: snapshot?.turnFolds,
+    forkBoundary,
     loadOlderMessages,
     isLoadingOlderMessages,
     handleSend,

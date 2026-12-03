@@ -1,8 +1,10 @@
-import { ArrowLeft, ChevronDown, ChevronUp, Maximize2, Minimize2, X } from "lucide-react"
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Maximize2, Minimize2, X } from "lucide-react"
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { FOCUS_FALLBACK_IGNORE_ATTRIBUTE } from "../../app/chatFocusPolicy"
 import { isEscapeClaimed, resolveEscapePress, VIEWER_FIELDS_KEEP_ESCAPE_ATTRIBUTE } from "../../lib/escape-key"
 import { cn } from "../../lib/utils"
+import { playEnter, type AttachmentStepMotion } from "./attachmentMotion"
+import { useScrollMemory } from "./scroll-memory"
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip"
 
 /**
@@ -35,7 +37,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip"
  * card, to the floor, and Close, which shuts the pane. Esc there is Back,
  * one level at a time, so it shuts the pane only from the floor itself.
  *
- * j/k (or ]/[) step when there's more than one item, but never while you're
+ * j/k (or ]/[) step when there's more than one item, and → and ← too where
+ * the items run sideways (a chat's attachments), but never while you're
  * typing in a field. In a pane beside the chat they're the viewer's only
  * while focus is in it: the chat is live then, and a j typed there is the
  * chat's. Over the chat they're the viewer's from anywhere but a field.
@@ -45,8 +48,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip"
  * Bottom padding for content that scrolls in the card and would otherwise end
  * hard on the window's edge where the card runs off it: a file's last line,
  * the last changed file. Nothing where the card is inset and has its own
- * bottom edge. Not for content that fills the card (a chat, a graph, a
- * table), which is meant to meet the edge.
+ * bottom edge. Not for content that fills the card (a chat, a table), which
+ * is meant to meet the edge.
  */
 export const VIEWER_END_PAD_CLASS = "group-data-[bleed]/viewer:pb-4"
 
@@ -58,6 +61,10 @@ export interface ViewerPlacement {
 
 const ViewerPlacementContext = createContext<ViewerPlacement | null>(null)
 export const ViewerPlacementProvider = ViewerPlacementContext.Provider
+/** For a view that lays itself out differently expanded: a delegator's board turns into columns. */
+export function useViewerPlacement(): ViewerPlacement | null {
+  return useContext(ViewerPlacementContext)
+}
 
 /**
  * The pane this card is in has a floor under what is opened in it (see
@@ -96,6 +103,8 @@ export interface ViewerMotion {
   cardEnters: boolean
   /** The pane was open and its content changed by pointer: the body fades in. */
   bodyEnters: boolean
+  /** A step through a chat's attachments arrived here: the body slides in (`attachmentMotion`). */
+  step?: Extract<AttachmentStepMotion, { kind: "slide" | "fade" }> | null
 }
 
 /** With no layer to say otherwise (a card used on its own), a card is something that just opened. */
@@ -158,14 +167,69 @@ function isTypingTarget(target: EventTarget | null) {
   return target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT"
 }
 
-/** Where each remembered body was left; see `scrollMemoryKey`. */
-const scrollMemory = new Map<string, number>()
 
 export interface ViewerNavigation {
   index: number
   count: number
   onPrevious: () => void
   onNext: () => void
+  /** What the buttons are called, for a view that steps through things of its own ("Previous file · K"). */
+  previousLabel?: string
+  nextLabel?: string
+  /**
+   * For a list with ends that does not wrap: false at that end, which
+   * dims its button and leaves its key with nothing to do.
+   */
+  hasPrevious?: boolean
+  hasNext?: boolean
+  /**
+   * Items side by side, like photos, rather than one under another, like
+   * files in a diff: the buttons point left and right, and ← and → step too.
+   */
+  horizontal?: boolean
+  /**
+   * A press past an end (a key, or a click on the dimmed button), for a list
+   * that shows there is nothing further. Without it such a press is ignored.
+   */
+  onEdge?: (direction: "next" | "previous") => void
+}
+
+/**
+ * What a key does to a card's navigation, or null for nothing: j or ] for
+ * the next item, k or [ for the previous, and → and ← where the items run
+ * sideways. Nothing for a key something nearer has answered (a menu), one
+ * held with a modifier, one typed in a field, an arrow a focused video or
+ * slider seeks with, or one with nowhere to step to.
+ */
+export function viewerNavigationStep(
+  event: ViewerNavigationKeyEvent,
+  options: { navigation: ViewerNavigation | undefined; typing: boolean; arrowsTaken?: boolean },
+): "next" | "previous" | null {
+  const press = viewerNavigationPress(event, options)
+  return press && !press.blocked ? press.direction : null
+}
+
+type ViewerNavigationKeyEvent = { key: string; defaultPrevented: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }
+
+/**
+ * The same, with a press at an end kept as one: `blocked`, for a list that
+ * answers it (`ViewerNavigation.onEdge`).
+ */
+export function viewerNavigationPress(
+  event: ViewerNavigationKeyEvent,
+  { navigation, typing, arrowsTaken = false }: { navigation: ViewerNavigation | undefined; typing: boolean; arrowsTaken?: boolean },
+): { direction: "next" | "previous"; blocked: boolean } | null {
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return null
+  if (!navigation || navigation.count < 2 || typing) return null
+  const arrows = navigation.horizontal && !arrowsTaken && !event.shiftKey
+  if (event.key === "j" || event.key === "]" || (arrows && event.key === "ArrowRight")) return { direction: "next", blocked: navigation.hasNext === false }
+  if (event.key === "k" || event.key === "[" || (arrows && event.key === "ArrowLeft")) return { direction: "previous", blocked: navigation.hasPrevious === false }
+  return null
+}
+
+/** A focused element that answers ← and → itself: a video or audio player seeks with them. */
+function takesArrows(target: EventTarget | null) {
+  return typeof HTMLMediaElement !== "undefined" && target instanceof HTMLMediaElement
 }
 
 export function ViewerSurface({
@@ -232,6 +296,7 @@ export function ViewerSurface({
   const motion = useContext(ViewerMotionContext)
   const [cardEnters] = useState(motion.cardEnters)
   const [bodyEnters] = useState(motion.bodyEnters)
+  const [stepEnter] = useState(motion.step ?? null)
   // The view's own Back (a previewed chat names what it goes back to), or
   // the pane's, for a view that has none of its own.
   const back = leading ?? (floor?.onBack ? (
@@ -250,16 +315,13 @@ export function ViewerSurface({
     if (scrollKey !== undefined) bodyRef.current?.scrollTo({ top: 0 })
   }, [scrollKey])
 
-  // Before paint, so the list is never seen at its top first.
+  // Before paint, so its first frame is already the start of the slide.
   useLayoutEffect(() => {
-    const body = bodyRef.current
-    if (!scrollMemoryKey || !body) return
-    const remembered = scrollMemory.get(scrollMemoryKey)
-    if (remembered) body.scrollTop = remembered
-    const remember = () => scrollMemory.set(scrollMemoryKey, body.scrollTop)
-    body.addEventListener("scroll", remember, { passive: true })
-    return () => body.removeEventListener("scroll", remember)
-  }, [scrollMemoryKey])
+    if (stepEnter && bodyRef.current) playEnter(bodyRef.current, stepEnter)
+  }, [stepEnter])
+
+  // Before paint, so the list is never seen at its top first.
+  useScrollMemory(scrollMemoryKey, bodyRef)
 
   // Focus comes here on open, so its keys work at once and nothing behind
   // (the composer, now inert) keeps it. A card that asks to be quiet about
@@ -286,8 +348,7 @@ export function ViewerSurface({
   useEffect(() => {
     function handleEscape(event: KeyboardEvent) {
       if (event.key !== "Escape") return
-      // A card on its way out, or under another (the graph, under the chat
-      // picked from it), is not the pane any more.
+      // A card on its way out, or under another, is not the pane any more.
       if (!surfaceRef.current || surfaceRef.current.closest("[inert]")) return
       const action = resolveEscapePress({
         repeat: event.repeat,
@@ -307,15 +368,12 @@ export function ViewerSurface({
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       // Something closer to the key (a menu, a field) already answered it.
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
-      if (!navigation || navigation.count < 2 || isTypingTarget(event.target) || !ownsKeys()) return
-      if (event.key === "j" || event.key === "]") {
-        event.preventDefault()
-        navigation.onNext()
-      } else if (event.key === "k" || event.key === "[") {
-        event.preventDefault()
-        navigation.onPrevious()
-      }
+      const press = viewerNavigationPress(event, { navigation, typing: isTypingTarget(event.target), arrowsTaken: takesArrows(event.target) })
+      if (!press || !navigation || (press.blocked && !navigation.onEdge) || !ownsKeys()) return
+      event.preventDefault()
+      if (press.blocked) navigation.onEdge?.(press.direction)
+      else if (press.direction === "next") navigation.onNext()
+      else navigation.onPrevious()
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
@@ -357,7 +415,9 @@ export function ViewerSurface({
           {back ? <div className="-ml-2 flex shrink-0 items-center">{back}</div> : null}
           {icon ? <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-4">{icon}</span> : null}
           <div className="flex min-w-0 flex-1 items-baseline gap-2">
-            <span className="min-w-0 max-w-[60%] shrink-0 truncate text-sm font-medium text-foreground">{title}</span>
+            {/* The cap keeps room for the subtitle. A title alone (a
+                delegator's list, headed by its name) has the row to itself. */}
+            <span className={cn("min-w-0 truncate text-sm font-medium text-foreground", subtitle ? "max-w-[60%] shrink-0" : "flex-1")}>{title}</span>
             {subtitle ? <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{subtitle}</span> : null}
           </div>
         </div>
@@ -368,8 +428,8 @@ export function ViewerSurface({
             <>
               <ViewerDivider />
               <span className="shrink-0 px-1 text-xs tabular-nums text-muted-foreground">{navigation.index + 1} of {navigation.count}</span>
-              <ViewerIconButton label="Previous (k)" onClick={navigation.onPrevious}><ChevronUp /></ViewerIconButton>
-              <ViewerIconButton label="Next (j)" onClick={navigation.onNext}><ChevronDown /></ViewerIconButton>
+              <ViewerIconButton label={navigation.previousLabel ?? "Previous (k)"} disabled={navigation.hasPrevious === false} onClick={navigation.onPrevious} onDisabledClick={navigation.onEdge && (() => navigation.onEdge?.("previous"))}>{navigation.horizontal ? <ChevronLeft /> : <ChevronUp />}</ViewerIconButton>
+              <ViewerIconButton label={navigation.nextLabel ?? "Next (j)"} disabled={navigation.hasNext === false} onClick={navigation.onNext} onDisabledClick={navigation.onEdge && (() => navigation.onEdge?.("next"))}>{navigation.horizontal ? <ChevronRight /> : <ChevronDown />}</ViewerIconButton>
             </>
           ) : null}
           <ViewerDivider />
@@ -382,7 +442,7 @@ export function ViewerSurface({
           <ViewerIconButton label={back && floor ? "Close" : "Close (Esc)"} onClick={floor ? floor.onShut : onClose}><X /></ViewerIconButton>
         </div>
       </header>
-      <div ref={bodyRef} className={cn("min-h-0 flex-1 overflow-auto", bodyEnters && VIEWER_BODY_ENTER_CLASS, bodyClassName)}>{children}</div>
+      <div ref={bodyRef} data-viewer-body className={cn("min-h-0 flex-1 overflow-auto", bodyEnters && VIEWER_BODY_ENTER_CLASS, bodyClassName)}>{children}</div>
     </div>
   )
 }
@@ -396,10 +456,14 @@ export function ViewerDivider() {
 }
 
 /** A header control: an icon, named by its tooltip, lit when it's the active choice. */
-export function ViewerIconButton({ label, active = false, onClick, children }: {
+export function ViewerIconButton({ label, active = false, disabled = false, onClick, onDisabledClick, children }: {
   label: string
   active?: boolean
+  /** Dimmed and inert, but still named by its tooltip: `aria-disabled`, not `disabled`, which would take the tooltip too. */
+  disabled?: boolean
   onClick: () => void
+  /** What a click does while it is disabled, if anything: a step past an end says there is none. */
+  onDisabledClick?: () => void
   children: ReactNode
 }) {
   return (
@@ -409,10 +473,12 @@ export function ViewerIconButton({ label, active = false, onClick, children }: {
           type="button"
           aria-label={label}
           aria-pressed={active || undefined}
-          onClick={onClick}
+          aria-disabled={disabled || undefined}
+          onClick={disabled ? onDisabledClick : onClick}
           className={cn(
             "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-4",
             active && "bg-muted text-foreground",
+            disabled && "cursor-default opacity-40 hover:bg-transparent hover:text-muted-foreground",
           )}
         >
           {children}
