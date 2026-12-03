@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
-import { CodexAppServerManager } from "./codex-app-server"
+import { buildCodexMcpIsolationConfig, CodexAppServerManager } from "./codex-app-server"
 
 class FakeCodexProcess extends EventEmitter {
   readonly stdin = new PassThrough()
@@ -67,8 +67,12 @@ describe("CodexAppServerManager", () => {
       }
     })
 
+    let spawnedWith: Record<string, string> | undefined
     const manager = new CodexAppServerManager({
-      spawnProcess: () => process as never,
+      spawnProcess: (_cwd, env) => {
+        spawnedWith = env
+        return process as never
+      },
     })
 
     await manager.startSession({
@@ -76,8 +80,11 @@ describe("CodexAppServerManager", () => {
       cwd: "/tmp/project",
       model: "gpt-5.4",
       sessionToken: null,
+      env: { KANNA_TOOLS_AUTH: "abc" },
     })
 
+    // Its shell commands inherit the chat's `kanna <tool>` credential.
+    expect(spawnedWith).toEqual({ KANNA_TOOLS_AUTH: "abc" })
     expect(process.messages).toHaveLength(3)
     expect((process.messages[0] as any).method).toBe("initialize")
     expect((process.messages[1] as any).method).toBe("initialized")
@@ -211,6 +218,7 @@ describe("CodexAppServerManager", () => {
       model: "gpt-5.4",
       sessionToken: null,
       pendingForkSessionToken: "thread-source",
+      pendingForkAt: "turn-7",
     })
 
     expect(started).toEqual({ sessionToken: "thread-fork-1", resumeFellBack: false })
@@ -219,6 +227,8 @@ describe("CodexAppServerManager", () => {
       "initialized",
       "thread/fork",
     ])
+    // Cut at the turn the fork's transcript ends on, whatever the source ran since.
+    expect((process.messages.find((message: any) => message.method === "thread/fork") as { params: unknown }).params).toMatchObject({ threadId: "thread-source", lastTurnId: "turn-7" })
   })
 
   test("maps fast mode and reasoning into app-server params", async () => {
@@ -280,6 +290,38 @@ describe("CodexAppServerManager", () => {
     expect(turnStart?.params.effort).toBe("xhigh")
     expect(turnStart?.params.serviceTier).toBe("fast")
     expect(turnStart?.params.collaborationMode?.settings?.reasoning_effort).toBe("xhigh")
+  })
+
+  test("each turn on the thread carries the delegator instructions only while the chat is one", async () => {
+    let turns = 0
+    const process = new FakeCodexProcess((message, child) => {
+      if (message.method === "initialize") {
+        child.writeServerMessage({ id: message.id, result: { userAgent: "codex-test" } })
+      } else if (message.method === "thread/start") {
+        child.writeServerMessage({ id: message.id, result: { thread: { id: "thread-1" }, model: "gpt-5.4" } })
+      } else if (message.method === "turn/start") {
+        const turn = { id: `turn-${++turns}`, status: "completed", error: null }
+        child.writeServerMessage({ id: message.id, result: { turn } })
+        child.writeServerMessage({ method: "turn/completed", params: { threadId: "thread-1", turn } })
+      }
+    })
+    const manager = new CodexAppServerManager({ spawnProcess: () => process as never })
+
+    for (const delegator of [false, true, false]) {
+      await manager.startSession({ chatId: "chat-1", cwd: "/tmp/project", model: "gpt-5.4", sessionToken: turns ? "thread-1" : null })
+      const turn = await manager.startTurn({ chatId: "chat-1", model: "gpt-5.4", content: "go", planMode: false, delegator, onToolRequest: async () => ({}) })
+      await collectStream(turn.stream)
+    }
+
+    // One thread throughout: the flag needs no new session, since Codex takes
+    // its instructions on every turn.
+    expect(process.messages.filter((message: any) => message.method === "thread/start")).toHaveLength(1)
+    expect(process.messages.filter((message: any) => message.method === "thread/resume")).toHaveLength(0)
+    const turnStarts = process.messages.filter((message: any) => message.method === "turn/start") as any[]
+    expect(turnStarts.map((message) => message.params.threadId)).toEqual(["thread-1", "thread-1", "thread-1"])
+    expect(turnStarts.map((message) => message.params.collaborationMode.settings.developer_instructions.includes("# This chat is a delegator")))
+      .toEqual([false, true, false])
+    expect(turnStarts.every((message) => message.params.collaborationMode.settings.developer_instructions.includes("# Kanna chats"))).toBe(true)
   })
 
   test("sends an explicit null service tier when fast mode is off", async () => {
@@ -506,6 +548,65 @@ describe("CodexAppServerManager", () => {
     // No second process: the chat's own app-server answered.
     expect(process.messages.filter((message: any) => message.method === "initialize")).toHaveLength(1)
     expect(process.killed).toBe(false)
+  })
+
+  // A session process that answers model/list with a single model, so a
+  // test can tell which session the request went to.
+  const modelListProcess = (model: string) => new FakeCodexProcess((message, child) => {
+    if (message.method === "initialize") {
+      child.writeServerMessage({ id: message.id, result: { userAgent: "codex-test" } })
+    } else if (message.method === "thread/start") {
+      child.writeServerMessage({
+        id: message.id,
+        result: { thread: { id: `thread-${model}` }, model, reasoningEffort: "medium" },
+      })
+    } else if (message.method === "model/list") {
+      child.writeServerMessage({
+        id: message.id,
+        result: {
+          data: [{
+            id: model,
+            model,
+            displayName: model,
+            description: "",
+            hidden: false,
+            isDefault: true,
+            defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: [],
+          }],
+          nextCursor: null,
+        },
+      })
+    }
+  })
+
+  test("listModels uses the newest live session without spawning a probe", async () => {
+    const older = modelListProcess("older-model")
+    const newer = modelListProcess("newer-model")
+    const processes = [older, newer]
+    const manager = new CodexAppServerManager({ spawnProcess: () => processes.shift() as never })
+
+    await manager.startSession({ chatId: "older", cwd: "/tmp/older", model: "older-model", sessionToken: null })
+    await manager.startSession({ chatId: "newer", cwd: "/tmp/newer", model: "newer-model", sessionToken: null })
+
+    expect((await manager.listModels("/tmp/home"))?.map((model) => model.model)).toEqual(["newer-model"])
+    expect(older.messages.some((message: any) => message.method === "model/list")).toBe(false)
+    expect(processes).toHaveLength(0)
+  })
+
+  test("listModels skips a closed newest session for an older live one", async () => {
+    const older = modelListProcess("older-model")
+    const newer = modelListProcess("newer-model")
+    const processes = [older, newer]
+    const manager = new CodexAppServerManager({ spawnProcess: () => processes.shift() as never })
+
+    await manager.startSession({ chatId: "older", cwd: "/tmp/older", model: "older-model", sessionToken: null })
+    await manager.startSession({ chatId: "newer", cwd: "/tmp/newer", model: "newer-model", sessionToken: null })
+    ;(manager as any).sessions.get("newer").closed = true
+
+    expect((await manager.listModels("/tmp/home"))?.map((model) => model.model)).toEqual(["older-model"])
+    expect(newer.messages.some((message: any) => message.method === "model/list")).toBe(false)
+    expect(processes).toHaveLength(0)
   })
 
   test("forwards every supported GPT-5.6 model and reasoning combination", async () => {
@@ -2548,6 +2649,37 @@ describe("CodexAppServerManager", () => {
     expect(resultEntry?.subtype).toBe("error")
     expect(resultEntry?.result).toBe("usage limit reached: resets at 5pm")
   })
+
+  test("the result carries how long the turn ran, since codex reports no duration", async () => {
+    const process = new FakeCodexProcess((message, child) => {
+      if (message.method === "initialize") {
+        child.writeServerMessage({ id: message.id, result: { userAgent: "codex-test" } })
+      } else if (message.method === "thread/start") {
+        child.writeServerMessage({
+          id: message.id,
+          result: { thread: { id: "thread-1" }, model: "gpt-5.4", reasoningEffort: "high" },
+        })
+      } else if (message.method === "turn/start") {
+        child.writeServerMessage({
+          id: message.id,
+          result: { turn: { id: "turn-1", status: "inProgress", error: null } },
+        })
+        setTimeout(() => {
+          child.writeServerMessage({
+            method: "turn/completed",
+            params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed", error: null } },
+          })
+        }, 40)
+      }
+    })
+    const manager = new CodexAppServerManager({ spawnProcess: () => process as never })
+    await manager.startSession({ chatId: "chat-1", cwd: "/tmp/project", model: "gpt-5.4", sessionToken: null })
+
+    const turn = await manager.startTurn({ chatId: "chat-1", model: "gpt-5.4", content: "hi", planMode: false, onToolRequest: async () => ({}) })
+    const entries = (await collectStream(turn.stream)).flatMap((event) => event.type === "transcript" ? [event.entry] : [])
+    const result = entries.find((entry) => entry.kind === "result")
+    expect(result?.kind === "result" ? result.durationMs : 0).toBeGreaterThanOrEqual(30)
+  })
 })
 
 describe("Codex shared tools", () => {
@@ -2839,6 +2971,186 @@ describe("Codex spawned agents", () => {
     await events
     await manager.startTurn({ chatId: "chat-1", model: "gpt-5.4", content: "next", planMode: false, onToolRequest: async () => ({}) })
     expect(process.messages.at(-1)).toMatchObject({ method: "turn/start", params: { threadId: ROOT } })
+    manager.stopAll()
+  })
+
+  test("background work is a command or an agent still running past the chat's turn, and every notification is activity", async () => {
+    const { send, settle, manager, events } = await startSpawningTurn()
+    const activity: string[] = []
+    manager.setProviderActivityListener((chatId) => activity.push(chatId))
+    expect(manager.hasPendingBackgroundWork("chat-1")).toBe(false)
+
+    const command = { type: "commandExecution", id: "cmd-1", command: "bun run dev", cwd: "/tmp", status: "inProgress" }
+    send("item/started", { threadId: ROOT, turnId: "turn-root", item: command })
+    send("item/completed", spawned())
+    send("turn/started", turnOf(AGENT, "turn-agent", "inProgress"))
+    send("turn/completed", rootCompleted())
+    await events
+    expect(manager.hasPendingBackgroundWork("chat-1")).toBe(true)
+    expect(activity.length).toBeGreaterThan(0)
+
+    send("item/completed", { threadId: ROOT, turnId: "turn-root", item: { ...command, status: "completed" } })
+    await settle()
+    // The agent is still on its turn.
+    expect(manager.hasPendingBackgroundWork("chat-1")).toBe(true)
+    send("turn/completed", turnOf(AGENT, "turn-agent", "completed"))
+    await settle()
+    expect(manager.hasPendingBackgroundWork("chat-1")).toBe(false)
+    expect(manager.hasPendingBackgroundWork("chat-unknown")).toBe(false)
+    manager.stopAll()
+  })
+})
+
+describe("disable pre-configured MCP servers", () => {
+  test("turns off config.toml servers by name, plugin servers under their plugin, and apps", () => {
+    expect(buildCodexMcpIsolationConfig({
+      configServerNames: ["node_repl", "kanna", "has.dot"],
+      servers: [
+        { name: "node_repl", pluginId: null },
+        // The built-in apps server: off through features.apps, never by name.
+        { name: "codex_apps", pluginId: null },
+        { name: "cua_repl", pluginId: "unified-computer-use@openai-bundled" },
+        { name: "code-review", pluginId: "code-review@openai-bundled" },
+        { name: "x", pluginId: "dotted.plugin@market" },
+      ],
+    })).toEqual({
+      "features.apps": false,
+      "mcp_servers.node_repl.enabled": false,
+      "plugins.unified-computer-use@openai-bundled.mcp_servers.cua_repl.enabled": false,
+      "plugins.code-review@openai-bundled.mcp_servers.code-review.enabled": false,
+    })
+  })
+
+  function isolatingProcess(options: { failDiscovery?: boolean } = {}) {
+    return new FakeCodexProcess((message, child) => {
+      if (message.method === "initialize") {
+        child.writeServerMessage({ id: message.id, result: { userAgent: "codex-test" } })
+      } else if (message.method === "config/read") {
+        child.writeServerMessage(options.failDiscovery
+          ? { id: message.id, error: { message: "unknown method" } }
+          : { id: message.id, result: { config: { mcp_servers: { node_repl: { command: "node_repl" } } } } })
+      } else if (message.method === "mcpServerStatus/list") {
+        if (options.failDiscovery) {
+          child.writeServerMessage({ id: message.id, error: { message: "unknown method" } })
+        } else if (!message.params.cursor) {
+          child.writeServerMessage({
+            id: message.id,
+            result: { data: [{ name: "node_repl", pluginId: null }], nextCursor: "page-2" },
+          })
+        } else {
+          child.writeServerMessage({
+            id: message.id,
+            result: { data: [{ name: "cua_repl", pluginId: "unified-computer-use@openai-bundled" }], nextCursor: null },
+          })
+        }
+      } else if (message.method === "thread/start" || message.method === "thread/resume") {
+        child.writeServerMessage({
+          id: message.id,
+          result: { thread: { id: "thread-1" }, model: "gpt-5.4", reasoningEffort: "high" },
+        })
+      }
+    })
+  }
+
+  test("on: lists the servers for the chat's cwd and starts the thread with them off", async () => {
+    const process = isolatingProcess()
+    const manager = new CodexAppServerManager({ spawnProcess: () => process as never })
+
+    await manager.startSession({
+      chatId: "chat-1",
+      cwd: "/tmp/project",
+      model: "gpt-5.4",
+      sessionToken: null,
+      disablePreconfiguredMcp: true,
+    })
+
+    const methods = process.messages.map((message: any) => message.method)
+    expect(methods.slice(0, 2)).toEqual(["initialize", "initialized"])
+    expect(methods.slice(2, -1).sort()).toEqual(["config/read", "mcpServerStatus/list", "mcpServerStatus/list"])
+    expect(methods.at(-1)).toBe("thread/start")
+    expect((process.messages.find((message: any) => message.method === "config/read") as any).params.cwd).toBe("/tmp/project")
+    expect((process.messages.at(-1) as any).params.config).toEqual({
+      "features.apps": false,
+      "mcp_servers.node_repl.enabled": false,
+      "plugins.unified-computer-use@openai-bundled.mcp_servers.cua_repl.enabled": false,
+    })
+    manager.stopAll()
+  })
+
+  test("on: a resumed thread gets the same overrides", async () => {
+    const process = isolatingProcess()
+    const manager = new CodexAppServerManager({ spawnProcess: () => process as never })
+
+    await manager.startSession({
+      chatId: "chat-1",
+      cwd: "/tmp/project",
+      model: "gpt-5.4",
+      sessionToken: "thread-1",
+      disablePreconfiguredMcp: true,
+    })
+
+    const resume = process.messages.at(-1) as any
+    expect(resume.method).toBe("thread/resume")
+    expect(resume.params.config["mcp_servers.node_repl.enabled"]).toBe(false)
+    expect(resume.params.config["features.apps"]).toBe(false)
+    manager.stopAll()
+  })
+
+  test("on: a server that cannot list its MCP servers still starts, with apps off", async () => {
+    const process = isolatingProcess({ failDiscovery: true })
+    const manager = new CodexAppServerManager({ spawnProcess: () => process as never })
+
+    await manager.startSession({
+      chatId: "chat-1",
+      cwd: "/tmp/project",
+      model: "gpt-5.4",
+      sessionToken: null,
+      disablePreconfiguredMcp: true,
+    })
+
+    expect((process.messages.at(-1) as any).params.config).toEqual({ "features.apps": false })
+    manager.stopAll()
+  })
+
+  test("off: no discovery and no MCP config", async () => {
+    const process = isolatingProcess()
+    const manager = new CodexAppServerManager({ spawnProcess: () => process as never })
+
+    await manager.startSession({ chatId: "chat-1", cwd: "/tmp/project", model: "gpt-5.4", sessionToken: null })
+
+    expect(process.messages.map((message: any) => message.method)).toEqual(["initialize", "initialized", "thread/start"])
+    expect((process.messages.at(-1) as any).params.config).toBeUndefined()
+    manager.stopAll()
+  })
+
+  test("a flip restarts the process and resumes the thread; no flip keeps it", async () => {
+    const processes: FakeCodexProcess[] = []
+    const manager = new CodexAppServerManager({
+      spawnProcess: () => {
+        const process = isolatingProcess()
+        processes.push(process)
+        return process as never
+      },
+    })
+    const start = (disablePreconfiguredMcp: boolean, sessionToken: string | null) => manager.startSession({
+      chatId: "chat-1",
+      cwd: "/tmp/project",
+      model: "gpt-5.4",
+      sessionToken,
+      disablePreconfiguredMcp,
+    })
+
+    await start(false, null)
+    await start(false, "thread-1")
+    expect(processes).toHaveLength(1)
+
+    await start(true, "thread-1")
+    expect(processes).toHaveLength(2)
+    expect(processes[0]!.killed).toBe(true)
+    expect((processes[1]!.messages.at(-1) as any).method).toBe("thread/resume")
+
+    await start(true, "thread-1")
+    expect(processes).toHaveLength(2)
     manager.stopAll()
   })
 })
