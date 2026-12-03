@@ -21,6 +21,7 @@ import { cloneRepository, createDirectory, ensureProjectDirectory, initializePro
 import { listRecentGitHubRepos } from "./github"
 import { SERVER_PROVIDERS, applyPiFaveModels } from "./provider-catalog"
 import { readProjectQuickActions, writeProjectQuickActions } from "./project-quick-actions"
+import { buildSecretsList } from "./secrets"
 import { installSkill, listGlobalSkillsWithSources, listInstalledSkills, searchSkills, uninstallSkill } from "./skills"
 import { writeStandaloneTranscriptExport } from "./standalone-export"
 import { TerminalManager } from "./terminal-manager"
@@ -37,6 +38,7 @@ import type {
   LlmProviderValidationResult,
   UsageLimitsSnapshot,
   ChatPreview,
+  WaitingOn,
 } from "../shared/types"
 
 
@@ -85,6 +87,13 @@ export interface ClientState {
    * incremental push carries it whenever this differs from what is current.
    */
   chatProvidersSent?: Map<string, string>
+  /**
+   * The turn folds a chat subscription has been sent, by fold, serialized,
+   * and the running turn it was last told of. A fold never changes once its
+   * turn has ended, so an incremental push carries only the folds not yet
+   * sent; the client adds them to what it holds.
+   */
+  chatTurnFoldsSent?: Map<string, { folds: Map<string, string>; running: string }>
   chatFollowing?: Map<string, boolean>
   chatWindowChecks?: Map<string, number>
   protectedDraftChatIds?: Set<string>
@@ -259,8 +268,23 @@ export function createWsRouter({
   let pendingBroadcastTimer: ReturnType<typeof setTimeout> | null = null
   let pendingBroadcastAll = false
   const pendingBroadcastChatIds = new Set<string>()
+  // Chats being made under an id their client chose, until they are written.
+  // The web client is on such a chat's page as it sends `chat.create`, so what
+  // that page sends next (its subscription, a git refresh, a first message)
+  // can be handled while the create is still on its way to disk, and would
+  // find no such chat. Whatever names one of these ids waits for it instead.
+  const chatCreations = new Map<string, Promise<unknown>>()
+  async function chatCreated(chatId: string) {
+    // A create that failed leaves no chat, and the caller says so in its own words.
+    await chatCreations.get(chatId)?.catch(() => {})
+  }
   const resolvedAnalytics = analytics ?? NoopAnalyticsReporter
-  const chatCommands = providedChatCommands ?? createChatCommands({ store, agent, analytics: resolvedAnalytics })
+  const chatCommands = providedChatCommands ?? createChatCommands({
+    store,
+    agent,
+    analytics: resolvedAnalytics,
+    delegatorMode: () => appSettings.getSnapshot().delegatorMode !== false,
+  })
 
   /**
    * Every chat that is not at rest: a turn in flight, or waiting on a
@@ -398,6 +422,14 @@ export function createWsRouter({
       pendingToolKinds.set(chatId, pendingTool.toolKind)
       if (pendingTool.preview) pendingUserInputPreviews.set(chatId, pendingTool.preview)
     }
+    // How many of what, for the chats that are waiting. Optional on the
+    // agent for the same reason as `getChatStatuses`.
+    const waitingOn = new Map<string, WaitingOn>()
+    for (const [chatId, status] of activeStatuses) {
+      if (status !== "waiting_on_subagent") continue
+      const counts = agent.getWaitingOn?.(chatId)
+      if (counts) waitingOn.set(chatId, counts)
+    }
     // Every input to the derive, in one string. `stateVersion` now moves only
     // when an append changed something the sidebar can show (see
     // `sidebarVisibleSignature` in event-store), so a streaming turn re-derives
@@ -414,6 +446,9 @@ export function createWsRouter({
       // Two questions of the same kind back to back share a tool kind, so the
       // text has to be in the key or the second one would show the first.
       JSON.stringify([...pendingUserInputPreviews].sort()),
+      // A chat stays waiting while the count under it falls, so the status
+      // alone would not say the row had changed.
+      JSON.stringify([...waitingOn].sort(([left], [right]) => left.localeCompare(right))),
     ].join("|")
     // A store without a version (the router tests' stubs mutate state
     // directly) gets no memo rather than a stale sidebar.
@@ -427,6 +462,7 @@ export function createWsRouter({
       drainingChatIds,
       pendingToolKinds,
       pendingUserInputPreviews,
+      waitingOn,
       workingTrees: worktreeProbe.getStates(),
       repoLabels: worktreeProbe.getRepoLabels(),
       projectsWithoutRepo: worktreeProbe.getProjectsWithoutRepo(),
@@ -638,8 +674,9 @@ export function createWsRouter({
           getChatStatuses(),
           agent.getDrainingChatIds(),
           topic.chatId,
-          (chatId) => store.getClientTranscript(chatId),
-          agent.getSubagents?.(topic.chatId)
+          (chatId, options) => store.getClientTranscript(chatId, 0, options),
+          agent.getSubagents?.(topic.chatId),
+          agent.getWaitingOn?.(topic.chatId)
         ),
       },
     }
@@ -673,8 +710,11 @@ export function createWsRouter({
       getChatStatuses(),
       agent.getDrainingChatIds(),
       chatId,
-      (id) => store.getClientTranscript(id, fromIndex ?? getEarliestChatWindowStart(id)),
-      agent.getSubagents?.(chatId)
+      // The folds cover the widest window any socket holds; one a socket's
+      // window does not reach is ignored by its client.
+      (id, options) => store.getClientTranscript(id, fromIndex ?? getEarliestChatWindowStart(id), { ...options, foldsFrom: getEarliestChatWindowStart(id) }),
+      agent.getSubagents?.(chatId),
+      agent.getWaitingOn?.(chatId)
     )
     if (cache) {
       (cache.chat ??= new Map()).set(key, data)
@@ -879,11 +919,31 @@ export function createWsRouter({
         const data = full ? sliceChatWindow(full, windowStart) : full
         const outlineCounts = ensureChatOutlineCounts(ws)
         const providersSent = ensureChatProvidersSent(ws)
+        const foldsSent = (ws.data.chatTurnFoldsSent ??= new Map())
         let body = toSocketChatSnapshot(data, advanced ? undefined : previous)
         // The outline is a few KB and would otherwise ride every streamed
         // push; an incremental body carries it only when a prompt was added.
         const outlineCount = data?.outline?.length ?? 0
         const providersJson = JSON.stringify(data?.availableProviders ?? null)
+        // A full body sends every fold; an incremental one, the new ones.
+        const foldsHeld = body?.incremental ? foldsSent.get(id) : undefined
+        const foldsNow = { folds: new Map(foldsHeld?.folds), running: "" }
+        if (body && data?.turnFolds) {
+          const { folds, ...running } = data.turnFolds
+          foldsNow.running = JSON.stringify(running)
+          const fresh: Record<string, (typeof folds)[string]> = {}
+          for (const [foldId, fold] of Object.entries(folds)) {
+            const json = JSON.stringify(fold)
+            if (foldsNow.folds.get(foldId) === json) continue
+            foldsNow.folds.set(foldId, json)
+            fresh[foldId] = fold
+          }
+          if (body.incremental) {
+            const changed = Object.keys(fresh).length > 0 || foldsNow.running !== foldsHeld?.running
+            const { turnFolds, ...withoutFolds } = body
+            body = (changed ? { ...withoutFolds, turnFolds: { ...running, folds: fresh } } : withoutFolds) as typeof body
+          }
+        }
         if (body?.incremental) {
           // The read anchor never changes mid-chat, and the client latches it
           // from the first full snapshot (`foldChatSnapshot` carries it forward).
@@ -917,10 +977,12 @@ export function createWsRouter({
           spans.set(id, { start: windowStart, end: data.startIndex + data.messages.length })
           outlineCounts.set(id, outlineCount)
           providersSent.set(id, providersJson)
+          foldsSent.set(id, foldsNow)
         } else {
           spans.delete(id)
           outlineCounts.delete(id)
           providersSent.delete(id)
+          foldsSent.delete(id)
         }
         sendSerializedSnapshot(ws, id, snapshotJson)
         diagnostics?.record("chat_snapshot_ms", performance.now() - started)
@@ -929,7 +991,8 @@ export function createWsRouter({
         continue
       }
       // project-git has a cheap version-counter signature, so an unchanged
-      // snapshot (e.g. thousands of diff files) skips payload building entirely.
+      // snapshot (e.g. thousands of diff files) skips payload building
+      // entirely.
       const precomputedSignature = topic.type === "project-git"
         ? getProjectGitSignature(topic.projectId)
         : null
@@ -1227,6 +1290,9 @@ export function createWsRouter({
   async function handleCommand(ws: ServerWebSocket<ClientState>, message: Extract<ClientEnvelope, { type: "command" }>) {
     const { command, id } = message
     try {
+      if (command.type !== "chat.create" && "chatId" in command && typeof command.chatId === "string") {
+        await chatCreated(command.chatId)
+      }
       if ("chatId" in command && typeof command.chatId === "string" && store.prepareTranscript && store.getChat(command.chatId)) {
         if (["chat.getEntryDebugRaw", "chat.getToolEntries", "chat.loadOlder", "chat.getReadAnchor"].includes(command.type)) {
           await store.prepareTranscript(command.chatId)
@@ -1625,7 +1691,20 @@ export function createWsRouter({
         // The chat actions are defined in chat-commands.ts, where the agents'
         // tools reach them too. Only the ack and the push are done here.
         case "chat.create": {
-          await finishChatCommand(ws, id, await chatCommands.create(command.projectId))
+          const creation = chatCommands.create(command.projectId, undefined, { chatId: command.chatId })
+          if (command.chatId !== undefined) {
+            const requestedId = command.chatId
+            chatCreations.set(requestedId, creation)
+            const forget = () => {
+              if (chatCreations.get(requestedId) === creation) chatCreations.delete(requestedId)
+            }
+            creation.then(forget, forget)
+          }
+          await finishChatCommand(ws, id, await creation)
+          return
+        }
+        case "chat.setDelegator": {
+          await finishChatCommand(ws, id, await chatCommands.setDelegator(command.chatId, command.delegator))
           return
         }
         case "chat.fork": {
@@ -1913,7 +1992,7 @@ export function createWsRouter({
           return
         }
         case "chat.cancel": {
-          await finishChatCommand(ws, id, await chatCommands.cancel(command.chatId))
+          await finishChatCommand(ws, id, await chatCommands.cancel(command.chatId, { cascade: command.cascade }))
           return
         }
         case "chat.stopDraining": {
@@ -1946,6 +2025,29 @@ export function createWsRouter({
         case "chat.respondTool": {
           await agent.respondTool(command)
           send(ws, { v: PROTOCOL_VERSION, type: "ack", id })
+          return
+        }
+        // The values in these two arrive once and stop at the secret store.
+        // Never log or echo the command; acks carry names only.
+        case "secrets.submit": {
+          const result = await agent.submitSecrets(command)
+          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result })
+          return
+        }
+        case "secrets.set": {
+          const project = store.getProject(command.projectId)
+          if (!project) throw new Error("Project not found")
+          await agent.secrets.set({ id: project.id, localPath: project.localPath }, command.key, command.value.trim())
+          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result: await buildSecretsList(agent.secrets, store) })
+          return
+        }
+        case "secrets.delete": {
+          await agent.secrets.delete(command.projectId, command.key)
+          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result: await buildSecretsList(agent.secrets, store) })
+          return
+        }
+        case "secrets.list": {
+          send(ws, { v: PROTOCOL_VERSION, type: "ack", id, result: await buildSecretsList(agent.secrets, store) })
           return
         }
         case "message.enqueue": {
@@ -2038,6 +2140,7 @@ export function createWsRouter({
       ws.data.chatEntrySpans?.clear()
       ws.data.chatProvidersSent?.clear()
       ws.data.chatOutlineCounts?.clear()
+      ws.data.chatTurnFoldsSent?.clear()
       ws.data.chatWindowStarts?.clear()
       ws.data.chatFollowing?.clear()
       ws.data.chatWindowChecks?.clear()
@@ -2080,11 +2183,18 @@ export function createWsRouter({
         ws.data.chatEntrySpans?.delete(parsed.id)
         ws.data.chatWindowStarts?.delete(parsed.id)
         ws.data.chatOutlineCounts?.delete(parsed.id)
+        ws.data.chatTurnFoldsSent?.delete(parsed.id)
         ws.data.chatProvidersSent?.delete(parsed.id)
         ws.data.chatFollowing?.delete(parsed.id)
         ws.data.chatWindowChecks?.delete(parsed.id)
         ws.data.sidebarPatchBases?.delete(parsed.id)
         clearBackgroundChatPush(ws, parsed.id)
+        // After the subscription is on the books, so an unsubscribe that
+        // arrives during the wait finds it and takes it off.
+        if (parsed.topic.type === "chat" && chatCreations.has(parsed.topic.chatId)) {
+          await chatCreated(parsed.topic.chatId)
+          if (ws.data.subscriptions.get(parsed.id) !== parsed.topic) return
+        }
         if (parsed.topic.type === "chat" && store.prepareTranscript && store.getChat(parsed.topic.chatId)) {
           try {
             await store.prepareTranscript(parsed.topic.chatId)
@@ -2135,6 +2245,7 @@ export function createWsRouter({
         ws.data.chatEntrySpans?.delete(parsed.id)
         ws.data.chatWindowStarts?.delete(parsed.id)
         ws.data.chatOutlineCounts?.delete(parsed.id)
+        ws.data.chatTurnFoldsSent?.delete(parsed.id)
         ws.data.chatProvidersSent?.delete(parsed.id)
         ws.data.chatFollowing?.delete(parsed.id)
         ws.data.chatWindowChecks?.delete(parsed.id)

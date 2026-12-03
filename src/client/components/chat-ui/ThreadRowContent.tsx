@@ -1,8 +1,10 @@
 import type { ReactNode } from "react"
-import { Loader2, MessageCircle, PencilLine } from "lucide-react"
+import { MessageCircle, PencilLine } from "lucide-react"
+import { StatusMark } from "./StatusMark"
 import type { SidebarChatRow } from "../../../shared/types"
 import type { SidebarThread } from "../../lib/thread-sections"
 import { cn } from "../../lib/utils"
+import { waitingOnLabel } from "../../lib/waiting-on"
 import { AnimatedShinyText } from "../ui/animated-shiny-text"
 import { ProjectIcon } from "../ui/project-icon"
 import { PROVIDER_ICONS } from "./ChatPreferenceControls"
@@ -28,33 +30,13 @@ function statusDotClass(archived: boolean) {
  * that want your attention.
  */
 export function renderChatStatusDot(chat: SidebarChatRow): ReactNode | null {
-  if (chat.status === "starting" || chat.status === "running") {
-    return <Loader2 className="size-3.5 shrink-0 animate-spin text-logo" />
-  }
+  if (chat.status === "starting" || chat.status === "running") return <StatusMark kind="working" />
   // Still going, but not in this chat: the grey a running task gets in the
   // Tasks widget, which is where the work is. Ahead of the unread ping,
   // because the reply it would flag is not the chat's last word.
-  if (chat.status === "waiting_on_subagent") {
-    return <Loader2 aria-label="Waiting on a subagent" className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
-  }
-  const color = chat.status === "waiting_for_user" ? "blue" : chat.unread ? "emerald" : null
-  if (!color) return null
-  return (
-    <div className="relative flex size-4 shrink-0 items-center justify-center">
-      <div
-        className={cn(
-          "absolute size-2.5 rounded-full kanna-ping",
-          color === "blue" ? "bg-blue-400/80" : "bg-emerald-400/80",
-        )}
-      />
-      <div
-        className={cn(
-          "size-2.5 rounded-full ring-2 ring-muted/20 dark:ring-muted/50",
-          color === "blue" ? "bg-blue-400" : "bg-emerald-400",
-        )}
-      />
-    </div>
-  )
+  if (chat.status === "waiting_on_subagent") return <StatusMark kind="waiting_on_subagent" label={waitingOnLabel(chat.waitingOn)} />
+  if (chat.status === "waiting_for_user") return <StatusMark kind="waiting" />
+  return chat.unread ? <StatusMark kind="unread" /> : null
 }
 
 export function ThreadRowContent({
@@ -139,6 +121,8 @@ export function ThreadRowContent({
   // keeps its pencil, since swapping the glyph as you click through rows is a
   // flicker in the corner of your eye for no information gained.
   const showsDraft = hasDraft
+  // A delegator's row is drawn as any chat's: with Delegator mode most chats
+  // are one, so a mark for it would say nothing and push out the harness.
   const HarnessIcon = showsDraft
     ? PencilLine
     : thread.row.provider ? PROVIDER_ICONS[thread.row.provider] : null

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react"
 import { Archive, Code, Copy, EyeOff, FolderOpen, Github, Pencil, PencilOff, Pin, PinOff, RotateCcw, Split, SquarePen, Trash2, UserRoundPlus } from "lucide-react"
+import { DelegatorIcon } from "../delegator-icon"
 import { getRepoUrlLabel } from "../../../../shared/git-url"
 import {
   ContextMenu,
@@ -160,11 +161,21 @@ export function ChatRowMenu({
   onRestore,
   onClearDraft,
   onDelete,
+  delegatorToggleTitle,
+  onToggleDelegator,
   leadingItems,
   children,
 }: {
   pinned?: boolean
   onTogglePin?: () => void
+  /** What the role switch says (`delegatorToggleTitle`). */
+  delegatorToggleTitle?: string
+  /**
+   * Makes the chat a delegator, or one that works directly. Absent where that
+   * cannot be done: an archived chat, and a harness with no chat tools to
+   * delegate with.
+   */
+  onToggleDelegator?: () => void
   canFork?: boolean
   /** Archived chats swap the Archive item for a leading Restore item. */
   archived?: boolean
@@ -217,6 +228,16 @@ export function ChatRowMenu({
             <ContextMenuItem onSelect={onTogglePin}>
               {pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
               <span className="text-xs font-medium">{pinned ? "Unpin" : "Pin"}</span>
+            </ContextMenuItem>
+          ) : null}
+          {onToggleDelegator ? (
+            // The role is in the agent's system prompt, so the flip waits for
+            // the chat's next turn, which restarts the agent's session with
+            // the conversation carried over. The item says so where it is read.
+            <ContextMenuItem onSelect={onToggleDelegator} title="Takes effect on this chat's next turn, which restarts its agent session">
+              <DelegatorIcon className="h-3.5 w-3.5" />
+              <span className="text-xs font-medium">{delegatorToggleTitle}</span>
+              <span className="ml-auto pl-3 text-[11px] text-muted-foreground">Next turn</span>
             </ContextMenuItem>
           ) : null}
           {/* Draft leads: its own section, for something only this chat has and

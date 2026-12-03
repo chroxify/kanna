@@ -1,4 +1,6 @@
+import type { ReactNode } from "react"
 import type { MessageSource } from "../../../shared/types"
+import { cn } from "../../lib/utils"
 import type { ProcessedResultMessage } from "./types"
 import { MetaRow, MetaLabel } from "./shared"
 
@@ -8,6 +10,8 @@ interface Props {
   nextPromptTimestamp?: string
   /** Who sent that prompt, when it was not the user. See `promptOriginLabel`. */
   nextPromptOrigin?: string
+  /** It closes a folded turn, whose header already says how long it took. */
+  endsFold?: boolean
 }
 
 /**
@@ -32,11 +36,11 @@ export function formatPromptBoundary(timestamp: string, origin?: string): string
  * the prompt that opens the next, so a prompt nobody typed is attributed
  * here, on the line that introduces it.
  */
-export function TimeBoundary({ label }: { label: string }) {
+export function TimeBoundary({ label, labelClassName }: { label: ReactNode; labelClassName?: string }) {
   return (
     <MetaRow className="px-0.5 text-xs tracking-wide">
       <div className="w-full h-[1px] bg-border/70"></div>
-      <MetaLabel className="whitespace-nowrap text-[12px] tracking-wide text-muted-foreground/60 flex-shrink-0">{label}</MetaLabel>
+      <MetaLabel className={cn("whitespace-nowrap text-[12px] tracking-wide text-muted-foreground/60 flex-shrink-0", labelClassName)}>{label}</MetaLabel>
       <div className="w-full h-[1px] bg-border/70"></div>
     </MetaRow>
   )
@@ -96,7 +100,7 @@ export function formatDuration(ms: number): string {
   return `${seconds}s`
 }
 
-export function ResultMessage({ message, nextPromptTimestamp, nextPromptOrigin }: Props) {
+export function ResultMessage({ message, nextPromptTimestamp, nextPromptOrigin, endsFold }: Props) {
   if (!message.success) {
     return (
       <div className="px-4 py-3 mx-2 my-1 rounded-lg bg-destructive/10 border border-destructive/20 text-destructive text-sm">
@@ -107,7 +111,9 @@ export function ResultMessage({ message, nextPromptTimestamp, nextPromptOrigin }
 
   const label = nextPromptTimestamp
     ? formatPromptBoundary(nextPromptTimestamp, nextPromptOrigin)
-    : `${formatPromptTimestamp(message.timestamp)} · Worked for ${formatDuration(message.durationMs)}`
+    : endsFold
+      ? formatPromptTimestamp(message.timestamp)
+      : `${formatPromptTimestamp(message.timestamp)} · Worked for ${formatDuration(message.durationMs)}`
 
   return <TimeBoundary label={label} />
 }
