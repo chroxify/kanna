@@ -239,23 +239,28 @@ describe("applyIncrementalChatSnapshot carried fields", () => {
   })
 })
 
-describe("foldChatSnapshot and a delegator's board", () => {
-  const ticket = (state: "in_progress" | "done") => ({
-    id: "tk_00000d", delegatorChatId: "chat-1", number: 13, title: "Escape hold", state, statusLine: "",
-    chats: [], createdAt: 0, updatedAt: 1, unread: state === "done", replyCount: 0,
+describe("the turn folds a push carries", () => {
+  const fold = (id: string) => ({ id, firstEntryId: `${id}-a`, lastEntryId: `${id}-b`, outcome: "completed" as const, keptEntryIds: [] })
+
+  test("an incremental push adds its folds to those held, which do not change", () => {
+    const current = { ...snapshot(0, ["a", "b"]), turnFolds: { folds: { p1: fold("p1") } } }
+    const started = foldChatSnapshot(current, null, { ...snapshot(2, ["c"], true), turnFolds: { folds: {}, runningTurnId: "p2" } })
+    expect(started?.turnFolds).toEqual({ folds: { p1: fold("p1") }, runningTurnId: "p2" })
+    const ended = foldChatSnapshot(started, null, { ...snapshot(3, ["d"], true), turnFolds: { folds: { p2: fold("p2") } } })
+    expect(ended?.turnFolds).toEqual({ folds: { p1: fold("p1"), p2: fold("p2") } })
   })
 
-  test("a push that changes only a ticket reaches the screen", () => {
-    const current = { ...snapshot(0, ["a"]), tickets: [ticket("in_progress")], ticketAttention: 0 }
-    const next = foldChatSnapshot(current, null, { ...snapshot(0, ["a"]), tickets: [ticket("done")], ticketAttention: 1 })
-    expect(next).not.toBe(current)
-    expect(next?.tickets?.[0]?.state).toBe("done")
+  test("an incremental push without them keeps the ones held", () => {
+    const current = { ...snapshot(0, ["a", "b"]), turnFolds: { folds: { p1: fold("p1") }, runningTurnId: "p2" } }
+    const next = foldChatSnapshot(current, null, snapshot(2, ["c"], true))
+    expect(ids(next)).toEqual(["a", "b", "c"])
+    expect(next?.turnFolds).toBe(current.turnFolds)
   })
 
-  test("an unchanged board keeps its identity through a push that changes the transcript", () => {
-    const current = { ...snapshot(0, ["a"]), tickets: [ticket("in_progress")], ticketAttention: 0 }
-    const next = foldChatSnapshot(current, null, { ...snapshot(0, ["a", "b"]), tickets: [ticket("in_progress")], ticketAttention: 0 })
-    expect(ids(next)).toEqual(["a", "b"])
-    expect(next?.tickets).toBe(current.tickets)
+  test("a full snapshot replaces them, and from a server that does not fold leaves none", () => {
+    const current = { ...snapshot(0, ["a", "b"]), turnFolds: { folds: { p1: fold("p1") } } }
+    expect(foldChatSnapshot(current, null, { ...snapshot(0, ["a", "b", "c"]), turnFolds: { folds: { p9: fold("p9") } } })?.turnFolds)
+      .toEqual({ folds: { p9: fold("p9") } })
+    expect(foldChatSnapshot(current, null, snapshot(0, ["a", "b", "c"]))?.turnFolds).toBeUndefined()
   })
 })

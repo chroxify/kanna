@@ -24,6 +24,14 @@ export function attachmentKind(mime: string): DisplayAttachment["kind"] {
 }
 
 /**
+ * The file never passes through memory: only an 8 KB header is read, the copy
+ * is file to file (an APFS clone on a Mac), and the media route streams it back.
+ * Downloads through the Cloudflare tunnel are not capped the way uploads are, so
+ * this is higher than the composer's upload limit in server.ts. It only guards disk.
+ */
+export const MAX_ATTACHMENT_BYTES = 1024 * 1024 * 1024
+
+/**
  * Copies a local file into the chat's media storage and describes it for the transcript.
  * Every tool that shows local files goes through here, so the files stay available
  * after the source changes and render through the same attachment card.
@@ -39,7 +47,7 @@ export async function storeLocalAttachment(
   try {
     const info = await handle.stat()
     if (!info.isFile()) throw new Error("Attachments must be files.")
-    if (info.size > 100 * 1024 * 1024) throw new Error("Attachments must be 100 MB or smaller.")
+    if (info.size > MAX_ATTACHMENT_BYTES) throw new Error(`Attachments must be ${MAX_ATTACHMENT_BYTES / 1024 ** 3} GB or smaller. "${path.basename(source)}" is ${(info.size / 1024 ** 3).toFixed(2)} GB.`)
     size = info.size
     const header = Buffer.alloc(Math.min(size, 8192))
     await handle.read(header, 0, header.length, 0)
@@ -98,9 +106,7 @@ export async function resolveAttachments(
   }
 }
 
-const sendAttachmentsSchema = attachmentSchema.extend({
-  ticketId: z.string().optional().describe("Delegator chats only: also post these on this ticket, as a reply. Other chats cannot post on tickets."),
-})
+const sendAttachmentsSchema = attachmentSchema
 
 export const DISPLAY_TOOLS: readonly KannaToolDefinition[] = [
   SHOW_VISUALIZATION_TOOL,
@@ -109,22 +115,10 @@ export const DISPLAY_TOOLS: readonly KannaToolDefinition[] = [
     description: "Show images, videos, and file links in the chat. Supply local paths or HTTP/HTTPS URLs. Local files are copied into the chat so they remain available after the source changes. Images and videos appear inline; other files appear as download links.",
     schema: sendAttachmentsSchema,
     async execute(input, context) {
-      const { attachments, ticketId } = sendAttachmentsSchema.parse(input)
-      // Before anything is copied, so a wrong ticket leaves nothing behind.
-      if (ticketId) {
-        if (!context.orchestration) throw new Error("Tickets are not available in this session.")
-        context.orchestration.checkTicket(context.chatId, ticketId)
-      }
-      const { attachments: resolved, cleanup } = await resolveAttachments(attachments, context)
-      if (ticketId) {
-        // The same files, by the same URLs: the ticket refers to them, it does not copy them.
-        await context.orchestration!.replyToTicket(context.chatId, { ticketId, text: "", artifacts: resolved }).catch(async (error) => {
-          await cleanup()
-          throw error
-        })
-      }
+      const { attachments } = sendAttachmentsSchema.parse(input)
+      const { attachments: resolved } = await resolveAttachments(attachments, context)
       return {
-        content: [{ type: "text", text: `Displayed ${resolved.length} attachment${resolved.length === 1 ? "" : "s"}${ticketId ? `, and posted them on ticket ${ticketId}` : ""}.` }],
+        content: [{ type: "text", text: `Displayed ${resolved.length} attachment${resolved.length === 1 ? "" : "s"}.` }],
         structuredContent: { displayed: true, attachments: resolved },
         transcriptContent: resolved,
       }
