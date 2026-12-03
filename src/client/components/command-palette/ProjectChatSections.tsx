@@ -49,8 +49,9 @@ export interface ProjectChatGroup {
 }
 
 /**
- * One project's chats under the sidebar Chats tab's headings — Pinned, In
- * Progress, Review, Relevant, date buckets, Archived — empty groups dropped.
+ * One project's chats under the sidebar Chats tab's headings — Pinned,
+ * In Progress, Review, Relevant, date buckets, Archived — empty groups
+ * dropped.
  * The palette's "Chats in <project>" page and the new chat page's project card
  * both group by this, so the two read the same.
  */

@@ -7,6 +7,7 @@ import type {
   ChatTouchedFilesResult,
   KannaStatus,
   LocalProjectsSnapshot,
+  WaitingOn,
   SidebarChatRow,
   SidebarData,
   SidebarProjectGroup,
@@ -17,9 +18,8 @@ import type { ProjectRepoLabel } from "./worktree-probe"
 import type { ChatRecord, StoreState, TouchedFile } from "./events"
 import { resolveLocalPath } from "./paths"
 import { SERVER_PROVIDERS } from "./provider-catalog"
-import { isSubChat } from "../shared/sub-chat"
 import { buildTranscriptOutline } from "../shared/transcript-window"
-import type { TranscriptOutlineEntry } from "../shared/types"
+import type { ChatTurnFolds, TranscriptOutlineEntry } from "../shared/types"
 
 const SIDEBAR_RECENT_WINDOW_MS = 24 * 60 * 60 * 1_000
 const SIDEBAR_FALLBACK_PREVIEW_LIMIT = 5
@@ -40,6 +40,15 @@ export function deriveStatus(chat: ChatRecord, activeStatus?: KannaStatus): Kann
   if (activeStatus) return activeStatus
   if (chat.lastTurnOutcome === "failed") return "failed"
   return "idle"
+}
+
+/**
+ * The count that goes with a status, on a row or a chat's runtime. Only with
+ * the status it explains: a chat whose last turn failed reads `failed` while
+ * work under it goes on, and a count there would be of nothing it shows.
+ */
+function waitingOnField(status: KannaStatus, waitingOn: WaitingOn | undefined) {
+  return status === "waiting_on_subagent" && waitingOn ? { waitingOn } : {}
 }
 
 function getSidebarChatSortTimestamp(chat: ChatRecord) {
@@ -200,6 +209,8 @@ export function deriveSidebarData(
     pendingToolKinds?: Map<string, string>
     /** Question or plan text per waiting chat; only read for chats in `pendingToolKinds`. */
     pendingUserInputPreviews?: Map<string, string>
+    /** What each chat that is waiting on a subagent is waiting on. */
+    waitingOn?: ReadonlyMap<string, WaitingOn>
     /** Per-project working-tree state, from `WorktreeProbe.getStates()`. */
     workingTrees?: ReadonlyMap<string, WorkingTreeProbe>
     /** Per-project repo/branch identity, from `WorktreeProbe.getRepoLabels()`. */
@@ -264,12 +275,13 @@ export function deriveSidebarData(
         // until their next turn records something.
         const uncommittedWork = dirtyTree != null
           && (chat.touchedFiles?.some((file) => isTouchLive(file, dirtyTree)) ?? false)
+        const status = deriveStatus(chat, activeStatuses.get(chat.id))
         return {
           _id: chat.id,
           _creationTime: chat.createdAt,
           chatId: chat.id,
           title: chat.title,
-          status: deriveStatus(chat, activeStatuses.get(chat.id)),
+          status,
           unread: chat.unread,
           ...(chat.doneAt ? { done: true, doneAt: chat.doneAt } : {}),
           localPath: project.localPath,
@@ -286,6 +298,7 @@ export function deriveSidebarData(
           // and only the hover card reads them (`chat.getPreview`).
           ...(pendingToolKind ? { pendingToolKind } : {}),
           ...(pendingUserInputPreview ? { pendingUserInputPreview } : {}),
+          ...waitingOnField(status, options?.waitingOn?.get(chat.id)),
           ...(uncommittedWork ? { uncommittedWork: true } : {}),
           ...(chat.archivedAt ? { archivedAt: chat.archivedAt } : {}),
           ...(chat.pinnedAt ? { pinnedAt: chat.pinnedAt } : {}),
@@ -293,6 +306,10 @@ export function deriveSidebarData(
           canFork: canForkChat(chat, activeStatuses, drainingChatIds) || undefined,
           ...(chat.parentChatId ? { parentChatId: chat.parentChatId } : {}),
           ...(chat.parentChatId && chat.adopted ? { adopted: true as const } : {}),
+          // Stated on every row, false included, so a client can tell a
+          // server that sends it from one that predates it.
+          hidden: Boolean(chat.hidden),
+          ...(chat.delegator ? { delegator: true as const } : {}),
         }
       })
   }
@@ -302,9 +319,13 @@ export function deriveSidebarData(
     const iconUrl = options?.projectIcons?.get(project.localPath)
     const chats = toSidebarChatRows(project, chatsByProjectId.get(project.id) ?? [])
     const archivedChats = toSidebarChatRows(project, archivedChatsByProjectId.get(project.id) ?? [])
-    // The lists a project shows leave sub-chats out; `chats` keeps them for lookups.
-    const listedChats = chats.filter((chat) => !isSubChat(chat))
+    // The lists a project shows leave hidden chats out; `chats` keeps them for lookups.
+    const listedChats = chats.filter((chat) => !chat.hidden)
     const { previewChats, olderChats } = getSidebarChatBuckets(listedChats, nowMs)
+    // Only for a project known to be in a repo: a probe for one that isn't
+    // reads as a clean tree, which would say "clean" about a folder git has
+    // never seen.
+    const workingTree = repoLabel ? options?.workingTrees?.get(project.id) : undefined
 
     return {
       groupKey: project.id,
@@ -320,6 +341,15 @@ export function deriveSidebarData(
         : options?.projectsWithoutRepo?.has(project.id)
           ? { hasGitRepo: false }
           : {}),
+      ...(workingTree
+        ? {
+            gitState: {
+              dirty: workingTree.trackedDirty,
+              ahead: workingTree.ahead,
+              untrackedOnly: workingTree.dirty && !workingTree.trackedDirty,
+            },
+          }
+        : {}),
       ...(repoLabel?.branchName ? { branchName: repoLabel.branchName } : {}),
       ...(repoLabel?.repoOwner ? { repoOwner: repoLabel.repoOwner } : {}),
       ...(repoLabel?.repoUrl ? { repoUrl: repoLabel.repoUrl } : {}),
@@ -430,8 +460,10 @@ export function deriveChatSnapshot(
   activeStatuses: Map<string, KannaStatus>,
   drainingChatIds: Set<string>,
   chatId: string,
-  getMessages: (chatId: string) => Pick<ChatSnapshot, "messages" | "startIndex" | "readAnchor"> & { outline?: TranscriptOutlineEntry[] },
-  subagents?: readonly SubagentActivity[]
+  getMessages: (chatId: string, options: { status: KannaStatus }) => Pick<ChatSnapshot, "messages" | "startIndex" | "readAnchor"> & { outline?: TranscriptOutlineEntry[]; forkEntryCount?: number; turnFolds?: ChatTurnFolds },
+  subagents?: readonly SubagentActivity[],
+  /** What the chat is waiting on, when it is. See `WaitingOn`. */
+  waitingOn?: WaitingOn
 ): ChatSnapshot | null {
   const chat = state.chatsById.get(chatId)
   if (!chat || chat.deletedAt) return null
@@ -446,12 +478,21 @@ export function deriveChatSnapshot(
     ))
     .sort((a, b) => a.createdAt - b.createdAt)
 
+  const status = deriveStatus(chat, activeStatuses.get(chat.id))
+  // The same rule as `ChatOrchestrator.isQueuePaused`, from what this has:
+  // a chat with a turn of its own going reads one of these statuses.
+  const turnGoing = status === "starting" || status === "running" || status === "waiting_for_user"
+  const queuePaused = chat.lastTurnOutcome === "cancelled"
+    && !turnGoing
+    && (state.queuedMessagesByChatId.get(chat.id)?.length ?? 0) > 0
   const runtime: ChatRuntime = {
     chatId: chat.id,
     projectId: project.id,
     localPath: project.localPath,
     title: chat.title,
-    status: deriveStatus(chat, activeStatuses.get(chat.id)),
+    status,
+    ...waitingOnField(status, waitingOn),
+    ...(queuePaused ? { queuePaused: true as const } : {}),
     isDraining: drainingChatIds.has(chat.id),
     provider: chat.provider,
     planMode: chat.planMode,
@@ -459,11 +500,20 @@ export function deriveChatSnapshot(
     sessionToken: chat.sessionToken,
     ...(chat.parentChatId ? { parentChatId: chat.parentChatId } : {}),
     ...(chat.parentChatId && chat.adopted ? { adopted: true as const } : {}),
+    ...(chat.hidden ? { hidden: true as const } : {}),
+    ...(chat.delegator ? { delegator: true as const } : {}),
+    ...(chat.nextRun ? { nextRun: chat.nextRun } : {}),
     ...(subagents?.length ? { subagents: [...subagents] } : {}),
     ...(schedules.length ? { schedules } : {}),
   }
 
-  const transcript = getMessages(chat.id)
+  const transcript = getMessages(chat.id, { status })
+  // Recorded on the fork, or derived from its transcript for an older one
+  // (`EventStore.forkEntryCountField`).
+  const forkEntryCount = transcript.forkEntryCount ?? chat.forkedEntryCount
+  if (chat.forkedFromChatId && forkEntryCount != null) {
+    runtime.forkedFrom = { chatId: chat.forkedFromChatId, at: chat.createdAt, entryCount: forkEntryCount }
+  }
 
   return {
     runtime,
@@ -479,5 +529,6 @@ export function deriveChatSnapshot(
     // window; the store caches it per transcript and only rebuilds when a
     // prompt is appended.
     outline: transcript.outline ?? buildTranscriptOutline(transcript.messages),
+    ...(transcript.turnFolds ? { turnFolds: transcript.turnFolds } : {}),
   }
 }

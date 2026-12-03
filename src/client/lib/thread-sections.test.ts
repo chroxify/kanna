@@ -10,7 +10,6 @@ import {
   getRecentThreads,
   getRelevantThreads,
   getReviewThreads,
-  isSubChat,
   isUnreadForUser,
   listedThreads,
   mergeRelevantThreads,
@@ -33,43 +32,39 @@ function makeChatRow(overrides: Partial<SidebarChatRow> & Pick<SidebarChatRow, "
   }
 }
 
-describe("sub-chats", () => {
+describe("hidden chats", () => {
   test("stay findable in the flattened threads but are left out of what a list shows", () => {
     const data = makeSidebarData()
-    data.projectGroups[0]!.chats.push(makeChatRow({ chatId: "child", title: "Parser audit", parentChatId: "chat-1", lastMessageAt: 950 }))
+    data.projectGroups[0]!.chats.push(makeChatRow({ chatId: "child", title: "Parser audit", parentChatId: "chat-1", hidden: true, lastMessageAt: 950 }))
     const threads = flattenSidebarThreads(data)
     expect(threads.some((thread) => thread.chatId === "child")).toBe(true)
     expect(listedThreads(threads).some((thread) => thread.chatId === "child")).toBe(false)
-    expect(isSubChat(threads.find((thread) => thread.chatId === "child")!.row)).toBe(true)
     // With none to drop, the same array comes back, so nothing downstream re-derives.
     const plain = flattenSidebarThreads(makeSidebarData())
     expect(listedThreads(plain)).toBe(plain)
   })
 
-  test("a chat an agent adopted stays in every list, whoever started it", () => {
+  test("the field decides, not the parent link", () => {
     const data = makeSidebarData()
     data.projectGroups[0]!.chats.push(
-      makeChatRow({ chatId: "mine", title: "Release notes", parentChatId: "chat-1", adopted: true, lastMessageAt: 960 }),
-      makeChatRow({ chatId: "child", title: "Parser audit", parentChatId: "chat-1", lastMessageAt: 950 }),
+      // A sub-chat an agent listed, and a chat with no parent that is hidden.
+      makeChatRow({ chatId: "listed-child", title: "Release notes", parentChatId: "chat-1", hidden: false, lastMessageAt: 960 }),
+      makeChatRow({ chatId: "hidden-own", title: "Parser audit", hidden: true, lastMessageAt: 950 }),
     )
     const listed = listedThreads(flattenSidebarThreads(data)).map((thread) => thread.chatId)
-    expect(listed).toContain("mine")
-    expect(listed).not.toContain("child")
-    expect(isSubChat(data.projectGroups[0]!.chats.find((chat) => chat.chatId === "mine")!)).toBe(false)
+    expect(listed).toContain("listed-child")
+    expect(listed).not.toContain("hidden-own")
   })
 })
 
 describe("isUnreadForUser", () => {
   // One rule for every count of chats that want you: the window title, the
   // chime, the notification and a channel's badge.
-  test("counts an unread chat at rest, and no sub-chat or chat still working", () => {
+  test("counts an unread chat at rest, and no chat still working", () => {
     const unread = (overrides: Partial<SidebarChatRow> = {}) => makeChatRow({ chatId: "c", title: "C", unread: true, ...overrides })
     expect(isUnreadForUser(unread())).toBe(true)
     expect(isUnreadForUser(unread({ status: "failed" }))).toBe(true)
     expect(isUnreadForUser(unread({ status: "waiting_for_user" }))).toBe(true)
-    expect(isUnreadForUser(unread({ parentChatId: "parent" }))).toBe(false)
-    // An adopted chat is in the lists, so its mark is the user's to hear about.
-    expect(isUnreadForUser(unread({ parentChatId: "parent", adopted: true }))).toBe(true)
     expect(isUnreadForUser(unread({ status: "waiting_on_subagent" }))).toBe(false)
     expect(isUnreadForUser(unread({ status: "running" }))).toBe(false)
     expect(isUnreadForUser(unread({ unread: false }))).toBe(false)
@@ -430,6 +425,30 @@ describe("computeThreadDateBuckets", () => {
     expect(buckets).toHaveLength(1)
     expect(buckets[0].label).toBe("Today")
     expect(buckets[0].threads.map((thread) => thread.chatId)).toEqual(["late", "early"])
+  })
+})
+
+describe("computeSidebarThreadSections: delegators", () => {
+  const NOW_MS = at(2026, 7, 15, 12)
+  // With Delegator mode most chats are delegators, so a delegator is filed
+  // like any other chat: there is no section of its own.
+  test("a delegator is filed by its state like any chat, and an empty one is not listed", () => {
+    const delegator = (chatId: string, overrides: Partial<SidebarChatRow> = {}) => (
+      makeChatRow({ chatId, title: chatId, delegator: true, lastMessageAt: at(2026, 7, 15), ...overrides })
+    )
+    const sections = computeSidebarThreadSections(flattenSidebarThreads(makeData([
+      delegator("d-running", { status: "running" }),
+      delegator("d-unread", { unread: true }),
+      delegator("d-pinned", { pinnedAt: 1 }),
+      delegator("d-old", { lastMessageAt: at(2026, 5, 1) }),
+      delegator("d-empty", { lastMessageAt: undefined }),
+    ])), NOW_MS)
+    const ids = (threads: { chatId: string }[]) => threads.map((thread) => thread.chatId)
+    expect(Object.keys(sections)).not.toContain("delegators")
+    expect(ids(sections.pinned)).toEqual(["d-pinned"])
+    expect(ids(sections.inProgress)).toEqual(["d-running"])
+    expect(ids(sections.review)).toEqual(["d-unread"])
+    expect(ids(sections.buckets.flatMap((bucket) => bucket.threads))).toEqual(["d-old"])
   })
 })
 

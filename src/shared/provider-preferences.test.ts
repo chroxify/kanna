@@ -32,7 +32,6 @@ describe("per-model defaults normalization", () => {
 
     expect(preference.modelDefaults.opus).toEqual({
       reasoningEffort: "low",
-      contextWindow: "1m",
       fastMode: false,
     })
   })
@@ -94,7 +93,7 @@ describe("resolveProviderModelOptions", () => {
   test("tolerates a preference from a server that predates per-model defaults", () => {
     const legacy = {
       model: "opus",
-      modelOptions: { reasoningEffort: "high", contextWindow: "1m", fastMode: false },
+      modelOptions: { reasoningEffort: "high", fastMode: false },
       planMode: false,
       autoPlan: false,
     } as unknown as ProviderPreference<ClaudeModelOptions>
@@ -110,8 +109,8 @@ describe("mergeProviderDefaultsPatch model defaults", () => {
       ...createDefaultProviderDefaults(),
       claude: normalizeClaudePreference({
         model: "sonnet",
-        modelOptions: { reasoningEffort: "high", contextWindow: "200k" },
-        modelDefaults: { opus: { reasoningEffort: "medium", contextWindow: "200k" } },
+        modelOptions: { reasoningEffort: "high" },
+        modelDefaults: { opus: { reasoningEffort: "medium" } },
       }),
     }
   }
@@ -123,7 +122,6 @@ describe("mergeProviderDefaultsPatch model defaults", () => {
 
     expect(merged.claude.modelDefaults.haiku).toEqual({
       reasoningEffort: "low",
-      contextWindow: "200k",
       fastMode: false,
     })
   })
@@ -135,7 +133,6 @@ describe("mergeProviderDefaultsPatch model defaults", () => {
 
     expect(merged.claude.modelDefaults.opus).toEqual({
       reasoningEffort: "medium",
-      contextWindow: "200k",
       fastMode: true,
     })
     expect(merged.claude.model).toBe("sonnet")

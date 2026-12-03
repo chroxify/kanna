@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
-import { DEFAULT_RIGHT_SIDEBAR_SIZE, persistedChatViewers, useRightSidebarStore } from "./rightSidebarStore"
+import { DEFAULT_RIGHT_SIDEBAR_SIZE, persistedChatViewers, persistedRightSidebarState, useRightSidebarStore } from "./rightSidebarStore"
 import { getChatViewer, openViewer, useViewerStore } from "./viewerStore"
 
 const FILE = { kind: "file", projectId: "p1", path: "README.md" } as const
@@ -10,30 +10,50 @@ const IMAGE = { kind: "attachment", attachment: { url: "/media/a.png", name: "a.
 
 describe("viewerStore", () => {
   beforeEach(() => {
-    useRightSidebarStore.setState({ size: DEFAULT_RIGHT_SIDEBAR_SIZE, projects: {}, projectUi: {}, chatViewers: {} })
-    useViewerStore.setState({ chatKey: "", openCount: 0, chatJump: null, liveChatId: null })
+    useRightSidebarStore.setState({ size: DEFAULT_RIGHT_SIDEBAR_SIZE, projects: {}, projectUi: {}, chatViewers: {}, viewerWidthPx: null })
+    useViewerStore.setState({ chatKey: "", openCount: 0, chatJump: null, liveChatId: null, floor: null })
     useViewerStore.getState().setChat("chat-1")
   })
 
-  test("each chat keeps its own viewer, expanded state and width", () => {
+  test("each chat keeps its own viewer and expanded state", () => {
     openViewer(FILE)
     useViewerStore.getState().toggleExpanded()
-    useViewerStore.getState().setWidth(700)
 
     useViewerStore.getState().setChat("chat-2")
     expect(getChatViewer()).toBeNull()
 
     useViewerStore.getState().setChat("chat-1")
-    expect(getChatViewer()).toEqual({ item: FILE, expanded: true, widthPx: 700 })
+    expect(getChatViewer()).toEqual({ item: FILE, expanded: true })
   })
 
-  test("a dragged width holds within a kind and resets across review and preview", () => {
+  test("stepping to another attachment keeps the pane as it is: expanded, with its way back", () => {
+    const NEXT = { kind: "attachment", attachment: { url: "/media/b.png", name: "b.png", mimeType: "image/png", size: 1 } } as const
+    openViewer(CHAT)
+    openViewer(IMAGE, { expanded: true })
+    const before = getChatViewer()
+    useViewerStore.getState().replace(NEXT)
+    expect(getChatViewer()).toEqual({ ...before!, item: NEXT })
+    expect(useViewerStore.getState().changedByKey).toBe(true)
+    useViewerStore.getState().close()
+    expect(getChatViewer()).toEqual({ item: CHAT, expanded: false })
+  })
+
+  test("a width dragged in one chat is the width in every chat, and stays when the pane is shut", () => {
     openViewer(FILE)
     useViewerStore.getState().setWidth(700)
-    openViewer({ ...FILE, path: "docs/b.md" })
-    expect(getChatViewer()?.widthPx).toBe(700)
+    useViewerStore.getState().setChat("chat-2")
     openViewer(DIFF)
-    expect(getChatViewer()?.widthPx).toBeUndefined()
+    expect(useRightSidebarStore.getState().viewerWidthPx).toBe(700)
+    useViewerStore.getState().setWidth(560)
+    useViewerStore.getState().close()
+    useViewerStore.getState().setChat("chat-1")
+    expect(useRightSidebarStore.getState().viewerWidthPx).toBe(560)
+    expect(getChatViewer()).toEqual({ item: FILE, expanded: false })
+  })
+
+  test("the width is kept across a reload, with the viewers", () => {
+    useViewerStore.getState().setWidth(640)
+    expect(persistedRightSidebarState(useRightSidebarStore.getState())).toMatchObject({ viewerWidthPx: 640 })
   })
 
   test("a review left for another chat reopens at the file it was scrolled to", () => {
@@ -62,32 +82,27 @@ describe("viewerStore", () => {
       "chat-2": { item: { kind: "chart", payload: { title: "x", type: "bar", data: [] } }, expanded: false },
       "chat-3": { item: { kind: "attachment", attachment: { url: "blob:abc", name: "a.png", mimeType: "image/png", size: 1 } }, expanded: false },
       "": { item: FILE, expanded: false },
-      "chat-4": { item: FILE, expanded: true, widthPx: 640 },
+      "chat-4": { item: FILE, expanded: true },
     })).toEqual({
       "chat-1": { item: { ...DIFF, path: "src/b.ts" }, expanded: false },
-      "chat-4": { item: FILE, expanded: true, widthPx: 640 },
+      "chat-4": { item: FILE, expanded: true },
     })
   })
 
-  test("a chat preview has a width of its own, apart from a file's", () => {
+  test("a chat opened over a file arrives in the pane as it stands", () => {
     openViewer(FILE)
-    useViewerStore.getState().setWidth(700)
     openViewer(CHAT)
     expect(getChatViewer()).toEqual({ item: CHAT, expanded: false })
-    useViewerStore.getState().setWidth(520)
-    openViewer({ kind: "chat", chatId: "sub-2", back: ["sub-1"] })
-    expect(getChatViewer()?.widthPx).toBe(520)
   })
 
-  test("closing what opened over a chat preview goes back to the chat, at its width", () => {
+  test("closing what opened over a chat preview goes back to the chat", () => {
     openViewer(CHAT)
-    useViewerStore.getState().setWidth(520)
     openViewer(IMAGE)
     openViewer(FILE)
     expect(getChatViewer()?.item).toEqual(FILE)
 
     useViewerStore.getState().close()
-    expect(getChatViewer()).toEqual({ item: CHAT, expanded: false, widthPx: 520 })
+    expect(getChatViewer()).toEqual({ item: CHAT, expanded: false })
     useViewerStore.getState().close()
     expect(getChatViewer()).toBeNull()
   })
@@ -106,15 +121,15 @@ describe("viewerStore", () => {
 
   test("a chat preview comes back after a reload, also from under a chart", () => {
     expect(persistedChatViewers({
-      "chat-1": { item: { kind: "chat", chatId: "sub-2", back: ["sub-1"] }, expanded: false, widthPx: 520 },
+      "chat-1": { item: { kind: "chat", chatId: "sub-2", back: ["sub-1"] }, expanded: false },
       "chat-2": {
         item: { kind: "chart", payload: { title: "x", type: "bar", data: [] } },
         expanded: true,
-        returnTo: { item: CHAT, widthPx: 480 },
+        returnTo: { item: CHAT },
       },
     })).toEqual({
-      "chat-1": { item: { kind: "chat", chatId: "sub-2", back: ["sub-1"] }, expanded: false, widthPx: 520 },
-      "chat-2": { item: CHAT, expanded: true, widthPx: 480 },
+      "chat-1": { item: { kind: "chat", chatId: "sub-2", back: ["sub-1"] }, expanded: false },
+      "chat-2": { item: CHAT, expanded: true },
     })
   })
 
@@ -127,13 +142,12 @@ describe("viewerStore", () => {
     expect(getChatViewer()).toEqual({ item: FILE, expanded: false })
     useViewerStore.getState().closeAll()
 
-    // Over a docked chat preview: closing goes back to the chat, docked, at its width.
+    // Over a docked chat preview: closing goes back to the chat, docked.
     openViewer(CHAT)
-    useViewerStore.getState().setWidth(520)
     openViewer(VISUALIZATION, { expanded: true })
     expect(getChatViewer()?.expanded).toBe(true)
     useViewerStore.getState().close()
-    expect(getChatViewer()).toEqual({ item: CHAT, expanded: false, widthPx: 520 })
+    expect(getChatViewer()).toEqual({ item: CHAT, expanded: false })
 
     // Something else opened in its place is not left over the chat either.
     openViewer(VISUALIZATION, { expanded: true })
@@ -178,4 +192,117 @@ describe("viewerStore", () => {
     useViewerStore.getState().setChat("chat-2")
     expect(useViewerStore.getState().chatJump).toBeNull()
   })
+
+  describe("on a delegator, whose pane has a floor", () => {
+    const LIST = { kind: "delegated", chatId: "chat-1" } as const
+    // The page sets the floor, and the navbar's button opens the list.
+    const openOnList = () => {
+      useViewerStore.getState().setFloor(LIST)
+      openViewer(LIST)
+    }
+
+    test("setting the floor leaves the pane as it was", () => {
+      useViewerStore.getState().setFloor(LIST)
+      expect(getChatViewer()).toBeNull()
+
+      openViewer(FILE)
+      useViewerStore.getState().setFloor(null)
+      useViewerStore.getState().setFloor(LIST)
+      expect(getChatViewer()?.item).toEqual(FILE)
+    })
+
+    test("Escape steps down one level at a time: to the list, then shut", () => {
+      openOnList()
+      openViewer(CHAT)
+      openViewer({ kind: "chat", chatId: "sub-2", back: ["sub-1"] })
+      openViewer(IMAGE)
+
+      useViewerStore.getState().close()
+      expect(getChatViewer()?.item).toEqual({ kind: "chat", chatId: "sub-2", back: ["sub-1"] })
+      useViewerStore.getState().close()
+      expect(getChatViewer()?.item).toEqual(CHAT)
+      useViewerStore.getState().close()
+      expect(getChatViewer()?.item).toEqual(LIST)
+      useViewerStore.getState().close()
+      expect(getChatViewer()).toBeNull()
+    })
+
+    test("the Close button shuts the pane from any level", () => {
+      openOnList()
+      openViewer(CHAT)
+      openViewer(IMAGE)
+      useViewerStore.getState().shut()
+      expect(getChatViewer()).toBeNull()
+    })
+
+    test("something opened while the pane is shut still has the list under it", () => {
+      useViewerStore.getState().setFloor(LIST)
+      openViewer(CHAT)
+      useViewerStore.getState().stepBack()
+      expect(getChatViewer()?.item).toEqual(LIST)
+    })
+
+    test("a shut pane stays shut when the page sets its floor again", () => {
+      openOnList()
+      useViewerStore.getState().shut()
+      useViewerStore.getState().setFloor(LIST)
+      expect(getChatViewer()).toBeNull()
+    })
+
+    test("a file opened over the list goes back to the list", () => {
+      openOnList()
+      openViewer(FILE)
+      useViewerStore.getState().close()
+      expect(getChatViewer()).toEqual({ item: LIST, expanded: false })
+    })
+
+    test("a chat picked from the list goes back to it", () => {
+      openOnList()
+      openViewer({ kind: "chat", chatId: "sub-1", delegated: "chat-1" })
+      useViewerStore.getState().stepBack()
+      expect(getChatViewer()).toEqual({ item: LIST, expanded: false })
+    })
+
+    test("content that is gone leaves the list, not a shut pane", () => {
+      openOnList()
+      openViewer(CHAT)
+      openViewer(IMAGE)
+      useViewerStore.getState().closeAll()
+      expect(getChatViewer()?.item).toEqual(LIST)
+    })
+
+    test("taking the floor away shuts a pane that held only it, and leaves anything else", () => {
+      openOnList()
+      useViewerStore.getState().setFloor(null)
+      expect(getChatViewer()).toBeNull()
+
+      openOnList()
+      openViewer(CHAT)
+      useViewerStore.getState().setFloor(null)
+      expect(getChatViewer()?.item).toEqual(CHAT)
+      // And with no floor, close shuts the pane.
+      useViewerStore.getState().close()
+      expect(getChatViewer()).toBeNull()
+    })
+  })
+
+  describe("stepBack with no floor", () => {
+    test("goes back along a chat's trail and then shuts the pane", () => {
+      openViewer({ kind: "chat", chatId: "sub-2", back: ["sub-1"] })
+      useViewerStore.getState().stepBack()
+      expect(getChatViewer()?.item).toEqual(CHAT)
+      useViewerStore.getState().stepBack()
+      expect(getChatViewer()).toBeNull()
+    })
+
+    test("a chat picked from a delegator's list on a phone goes back to the list, which closes", () => {
+      openViewer({ kind: "delegated", chatId: "chat-1" })
+      openViewer({ kind: "chat", chatId: "sub-1", delegated: "chat-1" })
+      useViewerStore.getState().stepBack()
+      expect(getChatViewer()?.item).toEqual({ kind: "delegated", chatId: "chat-1" })
+      useViewerStore.getState().close()
+      expect(getChatViewer()).toBeNull()
+    })
+  })
 })
+

@@ -74,6 +74,23 @@ describe("renderChatStatusDot", () => {
     expect(html).not.toContain("bg-emerald-400")
   })
 
+  test("every mark is drawn centred in the same 16px slot, the spinner included", () => {
+    const marks = [
+      renderDot({ ...baseChat, status: "running" }),
+      renderDot({ ...baseChat, status: "starting" }),
+      renderDot({ ...baseChat, status: "waiting_on_subagent" }),
+      renderDot({ ...baseChat, status: "waiting_for_user" }),
+      renderDot({ ...baseChat, unread: true }),
+    ]
+    for (const html of marks) {
+      // The outermost element is the slot: 16px, not shrinking, its content centred.
+      const slot = html!.slice(0, html!.indexOf(">"))
+      for (const name of ["size-4", "shrink-0", "flex", "items-center", "justify-center"]) expect(slot).toContain(name)
+    }
+    // The spinner itself stays 14px, inside the slot.
+    expect(marks[0]).toContain("size-3.5 animate-spin")
+  })
+
   test("waiting on a subagent spins in grey, ahead of unread, and the title holds still", () => {
     const html = renderDot({ ...baseChat, status: "waiting_on_subagent", unread: true })
 
@@ -251,5 +268,36 @@ describe("ThreadRowContent detail label", () => {
 
     expect(html).toContain("<kbd")
     expect(html).toContain("3")
+  })
+})
+
+describe("ThreadRowContent and delegators", () => {
+  const iconUrl = "/api/project-icons/0123456789abcdef-0123456789ab.png"
+
+  // With Delegator mode most chats are delegators, so a row does not say it.
+  test("a delegator's row is drawn as any chat's: no compass, its harness or project icon", () => {
+    const plain = renderRow({ thread: thread({ delegator: true }), showStatus: true, detailLabel: "4h" })
+    expect(plain).not.toContain("lucide-compass")
+    expect(plain).toBe(renderRow({ thread: thread(), showStatus: true, detailLabel: "4h" }))
+
+    const withProjectIcon = renderRow({
+      thread: { ...thread({ delegator: true }), projectIconUrl: iconUrl },
+      showProjectIcon: true,
+      detailLabel: null,
+    })
+    expect(withProjectIcon).toContain(`src="${iconUrl}"`)
+    expect(withProjectIcon).not.toContain("lucide-compass")
+  })
+
+  test("a status mark or the draft pencil takes the slot, with no compass anywhere", () => {
+    for (const hoverActions of [undefined, <button key="a">Archive</button>]) {
+      const running = renderRow({ thread: thread({ delegator: true, status: "running" }), showStatus: true, detailLabel: "4h", hoverActions })
+      expect(running).toContain("animate-spin")
+      expect(running).not.toContain("lucide-compass")
+
+      const drafted = renderRow({ thread: thread({ delegator: true }), showStatus: true, hasDraft: true, detailLabel: "4h", hoverActions })
+      expect(drafted).toContain("lucide-pencil-line")
+      expect(drafted).not.toContain("lucide-compass")
+    }
   })
 })

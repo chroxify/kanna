@@ -194,21 +194,21 @@ describe("applyModelSelection", () => {
   }
 
   test("a model with saved defaults switches to them", () => {
-    const state = claudeState({ model: "sonnet", modelOptions: { reasoningEffort: "low", contextWindow: "200k", fastMode: false } })
+    const state = claudeState({ model: "sonnet", modelOptions: { reasoningEffort: "low", fastMode: false } })
     const defaults = defaultsWithClaudeModelDefaults({
-      opus: { reasoningEffort: "medium", contextWindow: "1m", fastMode: false },
+      opus: { reasoningEffort: "medium", fastMode: false },
     })
 
     const next = applyModelSelection(state, "opus", defaults)
 
     expect(next.model).toBe("opus")
-    expect(next.modelOptions).toMatchObject({ reasoningEffort: "medium", contextWindow: "1m" })
+    expect(next.modelOptions).toMatchObject({ reasoningEffort: "medium" })
   })
 
   test("a model without saved defaults keeps the current options", () => {
-    const state = claudeState({ model: "sonnet", modelOptions: { reasoningEffort: "low", contextWindow: "200k", fastMode: false } })
+    const state = claudeState({ model: "sonnet", modelOptions: { reasoningEffort: "low", fastMode: false } })
     const defaults = defaultsWithClaudeModelDefaults({
-      opus: { reasoningEffort: "medium", contextWindow: "1m", fastMode: false },
+      opus: { reasoningEffort: "medium", fastMode: false },
     })
 
     const next = applyModelSelection(state, "haiku", defaults)
@@ -218,20 +218,20 @@ describe("applyModelSelection", () => {
   })
 
   test("saved defaults are still normalized for the model they land on", () => {
-    const state = claudeState({ model: "opus", modelOptions: { reasoningEffort: "max", contextWindow: "1m", fastMode: true } })
+    const state = claudeState({ model: "opus", modelOptions: { reasoningEffort: "max", fastMode: true } })
     // Sonnet has no fast mode; a stale saved value must not survive the switch.
     const defaults = defaultsWithClaudeModelDefaults({
-      sonnet: { reasoningEffort: "high", contextWindow: "200k", fastMode: true },
+      sonnet: { reasoningEffort: "high", fastMode: true },
     })
 
     const next = applyModelSelection(state, "sonnet", defaults)
 
-    expect(next.modelOptions).toMatchObject({ reasoningEffort: "high", contextWindow: "200k", fastMode: false })
+    expect(next.modelOptions).toMatchObject({ reasoningEffort: "high", fastMode: false })
   })
 
   test("leaves the input state untouched", () => {
     const state = claudeState({ model: "sonnet" })
-    const defaults = defaultsWithClaudeModelDefaults({ opus: { reasoningEffort: "medium", contextWindow: "1m", fastMode: false } })
+    const defaults = defaultsWithClaudeModelDefaults({ opus: { reasoningEffort: "medium", fastMode: false } })
 
     applyModelSelection(state, "opus", defaults)
 
@@ -245,20 +245,19 @@ describe("deriveComposerOptionControls", () => {
   const cursorConfig = PROVIDERS.find((provider) => provider.id === "cursor")!
   const codexConfig = PROVIDERS.find((provider) => provider.id === "codex")!
 
-  test("claude exposes reasoning, plan mode, and (per model) context window + fast mode", () => {
-    const modelWithWindow = claudeConfig.models.find((model) => (model.contextWindowOptions?.length ?? 0) > 1)!
+  test("claude exposes reasoning, plan mode, and (per model) fast mode", () => {
+    const opus = claudeConfig.models.find((model) => model.id === "opus")!
     const controls = deriveComposerOptionControls(
-      claudeState({ model: modelWithWindow.id }),
+      claudeState({ model: opus.id }),
       claudeConfig
     )
 
     expect(controls.reasoning).not.toBeNull()
     expect(controls.mode).not.toBeNull()
-    expect(controls.contextWindow?.options.map((option) => option.id)).toEqual(["1m", "200k"])
-    expect(controls.fastMode !== null).toBe(Boolean(modelWithWindow.supportsFastMode))
+    expect(controls.fastMode !== null).toBe(Boolean(opus.supportsFastMode))
     // "Max" reasoning is disabled unless the model supports it.
     const max = controls.reasoning?.options.find((option) => option.id === "max")
-    expect(max?.disabled).toBe(!supportsClaudeMaxReasoningEffort(modelWithWindow.id))
+    expect(max?.disabled).toBe(!supportsClaudeMaxReasoningEffort(opus.id))
   })
 
   test("grok exposes reasoning and plan mode, not auto-plan or fast mode", () => {
@@ -276,7 +275,6 @@ describe("deriveComposerOptionControls", () => {
     expect(controls.reasoning?.options.map((option) => option.id)).toEqual(["low", "medium", "high"])
     expect(controls.mode?.options).toEqual(["full-access", "plan"])
     expect(controls.fastMode).toBeNull()
-    expect(controls.contextWindow).toBeNull()
   })
 
   test("cursor has no reasoning selector", () => {
@@ -292,10 +290,9 @@ describe("deriveComposerOptionControls", () => {
       cursorConfig
     )
     expect(controls.reasoning).toBeNull()
-    expect(controls.contextWindow).toBeNull()
   })
 
-  test("codex reasoning options are model-specific and no context window is offered", () => {
+  test("codex reasoning options are model-specific", () => {
     const controls = deriveComposerOptionControls(
       {
         provider: "codex",
@@ -307,7 +304,6 @@ describe("deriveComposerOptionControls", () => {
       codexConfig
     )
     expect(controls.reasoning?.options.length).toBeGreaterThan(0)
-    expect(controls.contextWindow).toBeNull()
   })
 
   test("only claude offers the third Auto Plan mode", () => {

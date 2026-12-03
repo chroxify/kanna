@@ -76,7 +76,7 @@ export function ModelDefaultsDialog({
                         { provider: provider.id, model: model.id, modelOptions, planMode: false, autoPlan: false } as ComposerState,
                         provider
                       )
-                      const hasOptions = Boolean(controls.reasoning ?? controls.contextWindow ?? controls.fastMode)
+                      const hasOptions = Boolean(controls.reasoning ?? controls.fastMode)
 
                       return (
                         <div key={model.id} className="flex items-center gap-2 py-1.5 pl-3 pr-1.5">
