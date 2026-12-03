@@ -174,16 +174,17 @@ export function shouldPreserveExistingProjectDiffs(
   )
 }
 
-/**
- * A delegator's ticket board, as the snapshot carries it. Whole, by value:
- * it is a few rows, and a push that changes only a ticket (a chat on it
- * finishing) changes nothing else this compares.
- */
-function sameTicketBoard(left: ChatSnapshot, right: ChatSnapshot) {
-  return left.ticketAttention === right.ticketAttention
-    && left.readDoneTotal === right.readDoneTotal
-    && (left.tickets === right.tickets || JSON.stringify(left.tickets) === JSON.stringify(right.tickets))
-    && (left.untrackedChatIds === right.untrackedChatIds || JSON.stringify(left.untrackedChatIds) === JSON.stringify(right.untrackedChatIds))
+/** What an incremental push leaves the client holding: the held folds plus the new ones. */
+function mergeTurnFolds(held: ChatSnapshot["turnFolds"], incoming: ChatSnapshot["turnFolds"]): ChatSnapshot["turnFolds"] {
+  if (!incoming) return held
+  if (!held) return incoming
+  const { folds, ...running } = incoming
+  return { ...running, folds: { ...held.folds, ...folds } }
+}
+
+/** The folds are a few ids per turn, and change only when a turn settles. */
+function sameTurnFolds(left: ChatSnapshot["turnFolds"], right: ChatSnapshot["turnFolds"]) {
+  return left === right || JSON.stringify(left) === JSON.stringify(right)
 }
 
 export function sameChatSnapshotCore(left: ChatSnapshot | null, right: ChatSnapshot | null) {
@@ -193,7 +194,7 @@ export function sameChatSnapshotCore(left: ChatSnapshot | null, right: ChatSnaps
     && sameQueuedMessages(left.queuedMessages, right.queuedMessages)
     && sameTranscriptEntries(left.messages, right.messages)
     && sameProviders(left.availableProviders, right.availableProviders)
-    && sameTicketBoard(left, right)
+    && sameTurnFolds(left.turnFolds, right.turnFolds)
 }
 
 /**
@@ -238,13 +239,13 @@ export function applyIncrementalChatSnapshot(
  * router's staleness tests compare and what the local cache is keyed on.
  */
 function assembleFolded(
-  current: Pick<ChatSnapshot, "messages" | "startIndex"> & Partial<Pick<ChatSnapshot, "availableProviders" | "readAnchor" | "outline">>,
+  current: Pick<ChatSnapshot, "messages" | "startIndex"> & Partial<Pick<ChatSnapshot, "availableProviders" | "readAnchor" | "outline" | "turnFolds">>,
   incoming: ChatSnapshot,
   messages: TranscriptEntry[],
   startIndex: number,
 ): ChatSnapshot {
   const carried = carriedFields(current, incoming)
-  const { runtime, queuedMessages, availableProviders, readAnchor, outline, incremental, messages: _m, startIndex: _s, ...rest } = incoming
+  const { runtime, queuedMessages, availableProviders, readAnchor, outline, turnFolds, incremental, messages: _m, startIndex: _s, ...rest } = incoming
   return {
     ...rest,
     runtime,
@@ -254,6 +255,7 @@ function assembleFolded(
     availableProviders: carried.availableProviders ?? availableProviders,
     readAnchor: carried.readAnchor ?? null,
     ...("outline" in carried ? { outline: carried.outline } : outline !== undefined ? { outline } : {}),
+    ...(carried.turnFolds !== undefined ? { turnFolds: carried.turnFolds } : {}),
     incremental: false,
   }
 }
@@ -264,15 +266,18 @@ function assembleFolded(
  * held snapshot still has them, so they carry forward.
  */
 function carriedFields(
-  current: Pick<ChatSnapshot, "messages" | "startIndex"> & Partial<Pick<ChatSnapshot, "availableProviders" | "readAnchor" | "outline">>,
+  current: Pick<ChatSnapshot, "messages" | "startIndex"> & Partial<Pick<ChatSnapshot, "availableProviders" | "readAnchor" | "outline" | "turnFolds">>,
   incoming: ChatSnapshot,
-): Partial<Pick<ChatSnapshot, "availableProviders" | "readAnchor" | "outline">> {
+): Partial<Pick<ChatSnapshot, "availableProviders" | "readAnchor" | "outline" | "turnFolds">> {
   return {
     availableProviders: incoming.availableProviders ?? current.availableProviders,
     readAnchor: incoming.readAnchor === undefined ? current.readAnchor ?? null : incoming.readAnchor,
     // Omitted means "same as before"; the server sends it only when a
     // prompt was added.
     ...(incoming.outline === undefined && current.outline !== undefined ? { outline: current.outline } : {}),
+    // The folds an incremental push carries are the new ones: they are added
+    // to those held, which never change. Absent, nothing changed.
+    ...(mergeTurnFolds(current.turnFolds, incoming.turnFolds) ? { turnFolds: mergeTurnFolds(current.turnFolds, incoming.turnFolds) } : {}),
   }
 }
 
@@ -323,8 +328,8 @@ export function foldChatSnapshot(
     availableProviders: sameProviders(current.availableProviders, next.availableProviders)
       ? current.availableProviders
       : next.availableProviders,
-    ...(sameTicketBoard(current, next)
-      ? { tickets: current.tickets, untrackedChatIds: current.untrackedChatIds }
+    ...(next.turnFolds !== undefined
+      ? { turnFolds: sameTurnFolds(current.turnFolds, next.turnFolds) ? current.turnFolds : next.turnFolds }
       : {}),
   }
 }
