@@ -24,9 +24,12 @@ async function setup() {
     enqueue: async () => { calls.push("enqueue"); return { queuedMessageId: "q" } },
     steer: async () => { calls.push("steer") },
     dequeue: async () => { calls.push("dequeue") },
-    cancel: async (chatId: string) => { calls.push(`cancel:${chatId}`) },
+    cancel: async (chatId: string, options?: { cascade?: boolean }) => {
+      calls.push(options?.cascade === false ? `cancel:${chatId}:turn-only` : `cancel:${chatId}`)
+    },
     closeChat: async (chatId: string) => { calls.push(`close:${chatId}`) },
     forkChat: async () => ({ chatId: "fork" }),
+    closeIdleSession: async (chatId: string, reason: string) => { calls.push(`closeIdle:${chatId}:${reason}`); return true },
   }
   const commands = createChatCommands({
     store,
@@ -69,6 +72,19 @@ describe("chat commands", () => {
     expect(tracked).toEqual(["chat_created"])
   })
 
+  test("a Grok chat cannot be made a delegator, and a delegator that went to Grok can stop", async () => {
+    const { commands, project, store } = await setup()
+    const grok = (await commands.create(project.id)).result.chatId
+    await store.setChatProvider(grok, "grok")
+    await expect(commands.setDelegator(grok, true)).rejects.toThrow("A Grok chat cannot be a delegator")
+    expect(store.getChat(grok)).not.toHaveProperty("delegator")
+
+    const switched = (await commands.create(project.id, undefined, { delegator: true })).result.chatId
+    await store.setChatProvider(switched, "grok")
+    await commands.setDelegator(switched, false)
+    expect(store.getChat(switched)).not.toHaveProperty("delegator")
+  })
+
   test("archiving an empty chat deletes it, and its own topic is pushed so open tabs see it go", async () => {
     const { commands, project, store } = await setup()
     const empty = (await commands.create(project.id)).result.chatId
@@ -79,6 +95,17 @@ describe("chat commands", () => {
     await store.appendMessage(used, timestamped({ kind: "user_prompt", content: "hello" }))
     expect((await commands.archive(used)).changed).toEqual({ sidebar: true, localProjects: true })
     expect(store.getChat(used)?.archivedAt).toBeDefined()
+  })
+
+  test("archiving a chat or marking it done closes its agent process at once", async () => {
+    const { commands, project, store, calls } = await setup()
+    const chatId = (await commands.create(project.id)).result.chatId
+    await store.appendMessage(chatId, timestamped({ kind: "user_prompt", content: "hello" }))
+    await commands.setDone(chatId, false)
+    expect(calls).toEqual([])
+    await commands.setDone(chatId, true)
+    await commands.archive(chatId)
+    expect(calls).toEqual([`closeIdle:${chatId}:done`, `closeIdle:${chatId}:archived`])
   })
 
   test("restoring a chat marks it done", async () => {
@@ -105,5 +132,13 @@ describe("chat commands", () => {
     expect((await commands.send({ type: "chat.send", chatId: "c", content: "hi" })).changed).toBeNull()
     expect((await commands.cancel("c")).changed).toBeNull()
     expect((await commands.enqueue({ type: "message.enqueue", chatId: "c", content: "hi" })).changed).toEqual({ sidebar: true, chatIds: ["c"] })
+  })
+
+  test("a stop takes its sub-chats unless it says cascade: false", async () => {
+    const { commands, calls } = await setup()
+    await commands.cancel("c")
+    await commands.cancel("c", { cascade: true })
+    await commands.cancel("c", { cascade: false })
+    expect(calls).toEqual(["cancel:c", "cancel:c", "cancel:c:turn-only"])
   })
 })

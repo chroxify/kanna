@@ -1,5 +1,6 @@
 import { memo, type HTMLAttributes, type ReactNode, type Ref } from "react"
 import { Archive, CircleCheck, RotateCcw, Split } from "lucide-react"
+import { delegatorToggleTitle } from "../../../lib/delegators"
 import { getThreadDetailLabel, type ThreadDetailScope } from "../../../lib/thread-detail-label"
 import type { SidebarThread } from "../../../lib/thread-sections"
 import { cn, normalizeChatId } from "../../../lib/utils"
@@ -38,8 +39,6 @@ interface ThreadRowProps {
   showProjectIcon?: boolean
   /** Adds a hover "Mark done" button, for rows in Relevant: done is how a chat leaves it. */
   showDoneAction?: boolean
-  /** See `ThreadRowContent`. */
-  delegatorMark?: boolean
   onSelect: (chatId: string) => void
   onCreateChat: (projectId: string) => void
   onRenameChat: (chat: SidebarThread["row"]) => void
@@ -56,7 +55,7 @@ interface ThreadRowProps {
 type ThreadRowBodyProps = Pick<
   ThreadRowProps,
   | "thread" | "isActive" | "archived" | "detailScope" | "nowMs" | "detailLabelOverride"
-  | "dimIdleTitles" | "showProjectIcon" | "showDoneAction" | "delegatorMark" | "onSelect" | "onForkChat" | "onArchiveChat" | "onRestoreChat"
+  | "dimIdleTitles" | "showProjectIcon" | "showDoneAction" | "onSelect" | "onForkChat" | "onArchiveChat" | "onRestoreChat"
 > & Omit<HTMLAttributes<HTMLDivElement>, "onSelect"> & { ref?: Ref<HTMLDivElement> }
 
 /**
@@ -81,7 +80,6 @@ export function ThreadRowBody({
   dimIdleTitles = true,
   showProjectIcon = false,
   showDoneAction = false,
-  delegatorMark,
   onSelect,
   onForkChat,
   onArchiveChat,
@@ -185,7 +183,6 @@ export function ThreadRowBody({
         dimIdleTitles={dimIdleTitles}
         hasDraft={hasDraft}
         showProjectIcon={showProjectIcon}
-        delegatorMark={delegatorMark}
         detailLabel={detailLabel}
         hoverActions={hoverActions}
       />
@@ -221,7 +218,6 @@ function ThreadRowImpl({
   dimIdleTitles = true,
   showProjectIcon = false,
   showDoneAction = false,
-  delegatorMark,
   onSelect,
   onCreateChat,
   onRenameChat,
@@ -260,7 +256,6 @@ function ThreadRowImpl({
         dimIdleTitles={dimIdleTitles}
         showProjectIcon={showProjectIcon}
         showDoneAction={showDoneAction}
-        delegatorMark={delegatorMark}
         onSelect={onSelect}
         onForkChat={onForkChat}
         onArchiveChat={onArchiveChat}
@@ -308,16 +303,13 @@ export function ThreadRowMenu({
   const hasDraft = useChatHasDraft(thread.row.chatId)
   const clearDraft = useChatInputStore((state) => state.clearDraft)
   const commands = useChatMenuCommands()
-  const delegator = Boolean(thread.row.delegator)
-  // Grok chats are not given the chat tools, so one cannot delegate. One
-  // that already is a delegator can still be made ordinary again.
-  const canToggleDelegator = commands !== null && !archived && (delegator || thread.row.provider !== "grok")
+  const toggleTitle = commands !== null && !archived ? delegatorToggleTitle(thread.row) : null
 
   return (
     <ChatRowMenu
       leadingItems={leadingItems}
-      delegator={delegator}
-      onToggleDelegator={canToggleDelegator ? () => commands.setDelegator(thread.row.chatId, !delegator) : undefined}
+      delegatorToggleTitle={toggleTitle ?? undefined}
+      onToggleDelegator={toggleTitle ? () => commands!.setDelegator(thread.row.chatId, !thread.row.delegator) : undefined}
       done={Boolean(thread.row.done)}
       onToggleDone={commands && !archived ? () => commands.setDone(thread.row.chatId, !thread.row.done) : undefined}
       canFork={thread.row.canFork}

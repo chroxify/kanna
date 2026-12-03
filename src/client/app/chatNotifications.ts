@@ -14,10 +14,7 @@ function getSidebarGroupChats(group: SidebarProjectGroup): SidebarChatRow[] {
   return [...group.chats, ...(group.archivedChats ?? [])]
 }
 
-/**
- * See `isUnreadForUser`. A sub-chat that stops to ask something still counts
- * as waiting, below.
- */
+/** See `isUnreadForUser`. A sub-chat that stops to ask something still counts as waiting, below. */
 const countsAsUnread = isUnreadForUser
 
 /** What the count needs besides the snapshot: the clock, and what only this browser knows. */
