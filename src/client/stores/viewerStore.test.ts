@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { DEFAULT_RIGHT_SIDEBAR_SIZE, persistedChatViewers, persistedRightSidebarState, useRightSidebarStore } from "./rightSidebarStore"
-import { handleTicketLinkClick, parseTicketLink } from "../lib/tickets"
 import { getChatViewer, openViewer, useViewerStore } from "./viewerStore"
 
 const FILE = { kind: "file", projectId: "p1", path: "README.md" } as const
@@ -25,6 +24,18 @@ describe("viewerStore", () => {
 
     useViewerStore.getState().setChat("chat-1")
     expect(getChatViewer()).toEqual({ item: FILE, expanded: true })
+  })
+
+  test("stepping to another attachment keeps the pane as it is: expanded, with its way back", () => {
+    const NEXT = { kind: "attachment", attachment: { url: "/media/b.png", name: "b.png", mimeType: "image/png", size: 1 } } as const
+    openViewer(CHAT)
+    openViewer(IMAGE, { expanded: true })
+    const before = getChatViewer()
+    useViewerStore.getState().replace(NEXT)
+    expect(getChatViewer()).toEqual({ ...before!, item: NEXT })
+    expect(useViewerStore.getState().changedByKey).toBe(true)
+    useViewerStore.getState().close()
+    expect(getChatViewer()).toEqual({ item: CHAT, expanded: false })
   })
 
   test("a width dragged in one chat is the width in every chat, and stays when the pane is shut", () => {
@@ -184,19 +195,19 @@ describe("viewerStore", () => {
 
   describe("on a delegator, whose pane has a floor", () => {
     const LIST = { kind: "delegated", chatId: "chat-1" } as const
-    const openOnList = () => useViewerStore.getState().setFloor(LIST, { openByDefault: true })
+    // The page sets the floor, and the navbar's button opens the list.
+    const openOnList = () => {
+      useViewerStore.getState().setFloor(LIST)
+      openViewer(LIST)
+    }
 
-    test("the list is put in an empty pane only when asked to open by default", () => {
+    test("setting the floor leaves the pane as it was", () => {
       useViewerStore.getState().setFloor(LIST)
       expect(getChatViewer()).toBeNull()
 
-      openOnList()
-      expect(getChatViewer()).toEqual({ item: LIST, expanded: false })
-    })
-
-    test("a pane already showing something is left alone", () => {
       openViewer(FILE)
-      openOnList()
+      useViewerStore.getState().setFloor(null)
+      useViewerStore.getState().setFloor(LIST)
       expect(getChatViewer()?.item).toEqual(FILE)
     })
 
@@ -292,31 +303,6 @@ describe("viewerStore", () => {
       useViewerStore.getState().close()
       expect(getChatViewer()).toBeNull()
     })
-  })
-
-  test("a ticket's link in another chat opens the ticket in that chat's pane, and Back shuts it", () => {
-    const clicked = { button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false, prevented: false, preventDefault() { this.prevented = true } }
-    const ticket = parseTicketLink("/chat/deleg-9?ticket=tk_00000d")!
-    handleTicketLinkClick(clicked, ticket, { canPreview: true, open: ({ chatId, ticketId }) => openViewer({ kind: "ticket", chatId, ticketId }) })
-    expect(clicked.prevented).toBe(true)
-    expect(getChatViewer()?.item).toEqual({ kind: "ticket", chatId: "deleg-9", ticketId: "tk_00000d" })
-    // chat-1 is an ordinary chat: the ticket's board is not this page's to go back to.
-    useViewerStore.getState().stepBack()
-    expect(getChatViewer()).toBeNull()
-  })
-
-  test("on its delegator's page the same link has the board under it", () => {
-    useViewerStore.getState().setChat("deleg-9")
-    openViewer({ kind: "ticket", chatId: "deleg-9", ticketId: "tk_00000d" })
-    useViewerStore.getState().stepBack()
-    expect(getChatViewer()?.item).toEqual({ kind: "delegated", chatId: "deleg-9" })
-  })
-
-  test("a modified click on a ticket's link is left to the browser", () => {
-    const clicked = { button: 0, metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false, prevented: false, preventDefault() { this.prevented = true } }
-    handleTicketLinkClick(clicked, { chatId: "deleg-9", ticketId: "tk_00000d" }, { canPreview: true, open: () => openViewer({ kind: "ticket", chatId: "deleg-9", ticketId: "tk_00000d" }) })
-    expect(clicked.prevented).toBe(false)
-    expect(getChatViewer()).toBeNull()
   })
 })
 

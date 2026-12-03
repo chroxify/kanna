@@ -38,12 +38,11 @@ import {
   Settings2,
   Share2,
   Sparkles,
-  SquareMenu,
   SquarePen,
   SquareTerminal,
   Terminal,
 } from "lucide-react"
-import type { ChatMode, ClaudeContextWindow, FsListResult, GitHubRecentReposResult, SidebarData } from "../../../shared/types"
+import type { ChatMode, FsListResult, GitHubRecentReposResult, SidebarData } from "../../../shared/types"
 import { DEFAULT_NEW_PROJECTS_DIRECTORY } from "../../../shared/types"
 import { REQUEST_ATTACH_FILES_EVENT } from "../../app/chatFocusPolicy"
 import type { KannaState } from "../../app/useKannaState"
@@ -76,8 +75,6 @@ import { useTerminalLayoutStore } from "../../stores/terminalLayoutStore"
 import { useTerminalPreferencesStore } from "../../stores/terminalPreferencesStore"
 import { useChatViewer, useViewerStore } from "../../stores/viewerStore"
 import { useSidebarViewStore } from "../../stores/sidebarViewStore"
-import { useDelegateStore } from "../../stores/delegateStore"
-import { delegatorDisplayTitle, projectDelegators, resolveDelegateTarget } from "../../lib/delegators"
 import { macSetup, macSetupAvailable, useMacSetupStore } from "../../lib/macApp"
 import { playChatNotificationSound } from "../../lib/chatSounds"
 import { useChatSoundPreferencesStore } from "../../stores/chatSoundPreferencesStore"
@@ -85,8 +82,6 @@ import { requestChatBrowserNotificationPermission } from "../../lib/chatBrowserN
 import { resolveChatBrowserNotificationPreferenceAfterPermission } from "../../app/settings/shared"
 import type { SidebarView } from "../chat-ui/sidebar/SidebarViewSwitcher"
 import { toggleDelegatedPane } from "../chat-ui/DelegatedListButton"
-import { createDelegator } from "../chat-ui/create-delegator"
-import { useAppDialog } from "../ui/app-dialog"
 import { DelegatorIcon } from "../chat-ui/delegator-icon"
 import { PROVIDER_ICONS } from "../chat-ui/ChatPreferenceControls"
 import { UsageSection } from "../../app/settings/UsageSection"
@@ -100,6 +95,7 @@ import {
   CommandItem,
   CommandList,
 } from "../ui/command"
+import { delegatorToggleTitle } from "../../lib/delegators"
 import { listedThreads } from "../../lib/thread-sections"
 import {
   computeSidebarThreadSections,
@@ -294,7 +290,6 @@ export function CommandPalette({ state }: { state: KannaState }) {
   const pendingSendTimes = usePendingSendStore((store) => (open ? store.sentAt : EMPTY_SEND_TIMES))
 
   const browser = useDirectoryBrowser(state.socket)
-  const dialog = useAppDialog()
 
   const editorPreset = useTerminalPreferencesStore((store) => store.editorPreset)
   // Editors this machine doesn't have are dropped from the palette rather than
@@ -359,14 +354,6 @@ export function CommandPalette({ state }: { state: KannaState }) {
     [sidebarData]
   )
   const settingsEntries = useMemo(() => getSettingsPaletteEntries(), [])
-  // The current project's delegators and which one the new chat page's
-  // delegate control sends to (useNewChatDelegate), for "Delegate to …".
-  const projectDelegatorThreads = useMemo(
-    () => projectDelegators(threads, state.activeProjectId),
-    [state.activeProjectId, threads]
-  )
-  const delegatePreference = useDelegateStore((store) => (state.activeProjectId ? store.projects[state.activeProjectId] : undefined))
-  const delegateTargetId = resolveDelegateTarget(projectDelegatorThreads, delegatePreference)?.chatId ?? null
 
   const close = useCallback(() => setOpen(false), [])
 
@@ -616,55 +603,6 @@ export function CommandPalette({ state }: { state: KannaState }) {
         // root already offers "New Chat in <current>").
         run: () => pushPage({ page: "project-chats" }),
       })
-      // How a project gets its first delegator: the new chat page's delegate
-      // control, which holds "New Delegator…", is there only once it has one.
-      // Found by typing, as on iOS, so the palette at rest does not offer it
-      // to every project.
-      list.push({
-        id: "new-delegator-current",
-        title: currentProjectTitle ? `New Delegator in ${currentProjectTitle}…` : "New Delegator…",
-        keywords: ["delegator", "delegate", "delegation", "delegated", "create delegator", "hand off", "orchestrate", "manager", "sub-chats", "subchats"],
-        icon: <DelegatorIcon className={ICON_CLASS} />,
-        searchOnly: true,
-        run: () => {
-          close()
-          void createDelegator({ projectId, socket: state.socket, dialog })
-        },
-      })
-      // The new chat page's delegate control: where a message typed there
-      // goes. Saved per project, as the control saves it, so it holds for the
-      // project's next new chat wherever it is picked from.
-      if (projectDelegatorThreads.length > 0) {
-        for (const delegator of projectDelegatorThreads) {
-          const title = delegatorDisplayTitle(delegator.title)
-          list.push({
-            id: `delegate-to-${delegator.chatId}`,
-            title: `Delegate to ${title}`,
-            keywords: ["delegate", "delegator", "delegation", "hand off", "send to", title],
-            icon: <DelegatorIcon className={ICON_CLASS} />,
-            hint: delegator.chatId === delegateTargetId ? "Current delegator" : "New chats",
-            searchOnly: true,
-            run: () => {
-              close()
-              useDelegateStore.getState().setPreference(projectId, { on: true, chatId: delegator.chatId })
-            },
-          })
-        }
-        list.push({
-          id: "dont-delegate",
-          title: "Don't Delegate",
-          keywords: ["delegate", "delegator", "stop delegating", "no delegator", "new chat", "off"],
-          icon: <SquarePen className={ICON_CLASS} />,
-          hint: delegateTargetId ? "New chats" : "Current",
-          searchOnly: true,
-          run: () => {
-            close()
-            // Keeps which one was last used, for turning it back on (useNewChatDelegate).
-            const store = useDelegateStore.getState()
-            store.setPreference(projectId, { on: false, chatId: store.projects[projectId]?.chatId })
-          },
-        })
-      }
     }
 
     // Focus mode narrows the sidebar to the current project. The exit variant
@@ -939,15 +877,15 @@ export function CommandPalette({ state }: { state: KannaState }) {
       }
     }
 
-    // The navbar's tickets button, for a delegator: its tickets, in the
+    // The navbar's button for a delegator: the list of its chats, in the
     // pane, under the same icon. No shortcut of its own.
     if (state.activeChatId && canShowPane && currentChatRow?.delegator) {
       const delegatorChatId = state.activeChatId
       list.push({
         id: "toggle-delegated",
-        title: viewerShown ? "Hide Tickets" : "Show Tickets",
-        keywords: ["tickets", "ticket", "board", "delegated", "delegator", "delegate", "sub-chats", "subchats", "sub chats", "chats", "list", "pane", "show", "hide", "toggle"],
-        icon: <ListTodo className={ICON_CLASS} />,
+        title: viewerShown ? "Hide Delegated" : "Show Delegated",
+        keywords: ["delegated", "delegator", "delegate", "sub-chats", "subchats", "sub chats", "chats", "list", "pane", "show", "hide", "toggle"],
+        icon: <DelegatorIcon className={ICON_CLASS} />,
         run: () => {
           close()
           toggleDelegatedPane(delegatorChatId)
@@ -1003,13 +941,13 @@ export function CommandPalette({ state }: { state: KannaState }) {
               .catch((error) => console.warn("[kanna] could not mark the chat done:", error))
           },
         })
-        // As the chat menu's item (ThreadRow): Grok chats aren't given the
-        // chat tools, so one can't start delegating, only stop.
-        if (chatRow.delegator || chatRow.provider !== "grok") {
+        // As the chat menu's item (ThreadRow).
+        const delegatorToggle = delegatorToggleTitle(chatRow)
+        if (delegatorToggle) {
           list.push({
             id: "toggle-delegator",
-            title: chatRow.delegator ? "Stop Delegating" : "Make Delegator",
-            keywords: ["delegator", "delegate", "delegation", "hand off", "orchestrate", "manager", "sub-chats", "subchats", "ordinary chat"],
+            title: delegatorToggle,
+            keywords: ["delegator", "delegate", "delegation", "hand off", "orchestrate", "manager", "sub-chats", "subchats", "ordinary chat", "work directly", "stop delegating"],
             icon: <DelegatorIcon className={ICON_CLASS} />,
             hint: "Next turn",
             searchOnly: true,
@@ -1065,7 +1003,7 @@ export function CommandPalette({ state }: { state: KannaState }) {
       // Option controls come from the same central availability registry
       // (lib/composer.ts deriveComposerOptionControls) that drives the chat
       // input's ChatPreferenceControls — nothing unavailable is ever offered.
-      const { mode, fastMode, reasoning, contextWindow } = composer.optionControls
+      const { mode, fastMode, reasoning } = composer.optionControls
       if (mode) {
         for (const option of mode.options) {
           if (option === mode.selected) continue
@@ -1119,23 +1057,6 @@ export function CommandPalette({ state }: { state: KannaState }) {
             run: () => {
               close()
               composer.setReasoningEffort(option.id)
-            },
-          })
-        }
-      }
-      if (contextWindow) {
-        for (const option of contextWindow.options) {
-          const isCurrent = contextWindow.selectedId === option.id
-          list.push({
-            id: `set-context-${option.id}`,
-            title: `Context Window: ${option.label}`,
-            keywords: ["context window", "context length", "tokens", option.id],
-            icon: <SquareMenu className={ICON_CLASS} />,
-            hint: isCurrent ? "Current window" : "Context window",
-            searchOnly: true,
-            run: () => {
-              close()
-              composer.setContextWindow(option.id as ClaudeContextWindow)
             },
           })
         }
@@ -1195,7 +1116,6 @@ export function CommandPalette({ state }: { state: KannaState }) {
   }, [
     close,
     composer,
-    dialog,
     currentChatGroup,
     currentChatRow,
     currentProjectTitle,
@@ -1216,8 +1136,6 @@ export function CommandPalette({ state }: { state: KannaState }) {
     runSettingsEffect,
     sidebarView,
     isPhoneLayout,
-    projectDelegatorThreads,
-    delegateTargetId,
     widgetsChatKey,
     widgetsOpen,
     state.activeChatId,
@@ -1551,7 +1469,6 @@ export function CommandPalette({ state }: { state: KannaState }) {
         const firstThread = projectChatSections
           ? [
             ...projectChatSections.pinned,
-            ...projectChatSections.delegators,
             ...projectChatSections.inProgress,
             ...projectChatSections.review,
             ...projectChatSections.relevant,
@@ -1664,7 +1581,6 @@ export function CommandPalette({ state }: { state: KannaState }) {
     const projectChatSectionThreads = projectChatSections
       ? [
         ...projectChatSections.pinned,
-        ...projectChatSections.delegators,
         ...projectChatSections.inProgress,
         ...projectChatSections.review,
         ...projectChatSections.relevant,

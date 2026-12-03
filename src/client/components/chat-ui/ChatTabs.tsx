@@ -3,7 +3,6 @@ import { DndContext, PointerSensor, closestCenter, useSensor, useSensors, type D
 import { SortableContext, arrayMove, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable"
 import { CSS as DndCSS } from "@dnd-kit/utilities"
 import { MessageSquareDashed, PencilLine, X } from "lucide-react"
-import { DelegatorIcon } from "./delegator-icon"
 import { getAdjacentChatTab, getChatTabAfterClose, groupChatTabs, type ChatTab } from "../../lib/chat-tabs"
 import { isMacApp } from "../../lib/macApp"
 import { flattenSidebarThreads, type SidebarThread } from "../../lib/thread-sections"
@@ -24,6 +23,15 @@ const alongTheBar: Modifier = ({ transform }) => ({ ...transform, y: 0 })
 
 /** The strong ease-out the app uses for UI that answers a pointer (`--ease-snappy`). */
 const TAB_MOVE_TRANSITION = { duration: 200, easing: "cubic-bezier(0.23, 1, 0.32, 1)" }
+
+/**
+ * A title cut to one line with an ellipsis, as `truncate` does, but by
+ * clamping wrapped lines rather than refusing to wrap: a `nowrap` title's
+ * least width is all of it, so a group of tabs could not shrink without
+ * spilling over the next group. This one's least width is a letter, so the
+ * tabs' own floor is what holds, and past it the bar scrolls.
+ */
+const TAB_TITLE_CLAMP = "line-clamp-1 break-all"
 
 interface TabProps {
   tab: ChatTab
@@ -74,9 +82,6 @@ const Tab = memo(function Tab({ tab, thread, active, isNew, editorLabel, actions
     <span className="relative flex size-4 shrink-0 items-center justify-center">
       {statusMark ?? (hasDraft
         ? <PencilLine className="h-4 w-4 shrink-0 text-logo" />
-        // A delegator's own mark, as on its sidebar row, where the navbar's
-        // "Delegator" tag is when tabs are off.
-        : thread?.row.delegator ? <DelegatorIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
         : thread ? (isGeneralProjectId(thread.projectId)
           ? <MessageSquareDashed className="h-4 w-4 shrink-0 text-muted-foreground" />
           : <ProjectIcon name={thread.projectTitle} iconUrl={thread.projectIconUrl} />) : null)}
@@ -118,7 +123,7 @@ const Tab = memo(function Tab({ tab, thread, active, isNew, editorLabel, actions
       {active ? (
         <EditableTitle title={title} onRename={(next) => onRename(tab.chatId, next)} />
       ) : (
-        <span className="min-w-0 truncate font-medium">{title}</span>
+        <span className={cn("min-w-0 font-medium", TAB_TITLE_CLAMP)}>{title}</span>
       )}
       {/* Laid over the tab's end, not given room in it: the title gets the
           whole tab, and the button appears on top of its tail when the tab is
@@ -247,7 +252,10 @@ function TabGroup({ projectId, title, iconUrl, collapsed, tabCount, onToggle, on
       role="group"
       aria-label={title}
       data-chat-tab-group={projectId}
-      className="pointer-events-auto mx-px flex h-[32px] min-w-0 shrink items-center rounded-[10px] border border-border/70 bg-background"
+      // No `min-w-0`, here or on the tabs' row: a group gives way only as far
+      // as its tabs' floors add up, and past that the bar scrolls. Below its
+      // content, the tabs would spill out over the next group.
+      className="pointer-events-auto mx-px flex h-[32px] shrink items-center rounded-[10px] border border-border/70 bg-background"
     >
       <button
         type="button"
@@ -266,7 +274,7 @@ function TabGroup({ projectId, title, iconUrl, collapsed, tabCount, onToggle, on
       {children ? (
         <>
           <span aria-hidden className="mx-0.5 h-4 w-px shrink-0 bg-border" />
-          <div className="flex min-w-0 shrink items-center">{children}</div>
+          <div className="flex shrink items-center">{children}</div>
         </>
       ) : null}
       {collapsed ? null : (
@@ -563,12 +571,9 @@ export const ChatTabs = memo(function ChatTabs({
   // Rendered with no tabs too: it is the navbar's flexible middle, and the
   // buttons on the right are held there by it.
   return (
-    // 9px down on the web, where the bar to line up with is the sidebar's,
-    // whose search icon sits lower than this row's center (set by eye
-    // against it). In the Mac app both bars center on the traffic lights.
-    // With the sidebar collapsed there is no bar to line up with, so the row
-    // goes back to its own center, on the clock and curve the sidebar leaves by.
-    <div className="pointer-events-none hidden min-w-0 flex-1 translate-y-[9px] md:flex mac-app:md:translate-y-0 transition-[translate] duration-300 ease-glide motion-reduce:transition-none group-data-[sidebar-collapsed]/navbar:translate-y-0">
+    // On the row's own center, which the sidebar's bar shares: 27px down on
+    // the web (KannaSidebar), the traffic lights' center in the Mac app.
+    <div className="pointer-events-none hidden min-w-0 flex-1 md:flex">
       <DndContext sensors={sensors} collisionDetection={closestCenter} modifiers={[alongTheBar]} onDragEnd={handleDragEnd}>
         <SortableContext items={tabIds} strategy={horizontalListSortingStrategy}>
           <div
