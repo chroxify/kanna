@@ -100,11 +100,10 @@ export function inlineChatToolExcerpt(message: ChatToolCall): string | null {
  * A chat's row as the quote over a message: the link between two
  * chats, drawn one way from both ends.
  *
- * A parent sends a sub-chat its task, and the sub-chat's report comes back.
- * Each of those messages quotes the chat at the other end with the same row,
- * so a reader who has met the link in one chat knows it in the other. In the
- * sub-chat it is also the way back to the parent, which no list of chats
- * offers (ParentChatLink).
+ * A parent sends a sub-chat its task, and the sub-chat's message quotes the
+ * parent with this row. It is also the way back to the parent, which no list
+ * of chats offers (ParentChatLink). The report that comes back is not quoted
+ * in the parent: it is a line of its own (`ReportMarker`).
  *
  * The row has no label of its own. Where it sits, over a message and joined
  * to it, is what says the message is tied to that chat, and a line of words

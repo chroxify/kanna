@@ -1,53 +1,12 @@
-import { isWorkingStatus, type SidebarChatRow } from "../../shared/types"
-import type { SidebarThread } from "./thread-sections"
+import { providerHasKannaTools, type SidebarChatRow } from "../../shared/types"
+import { isUnreadForUser, type SidebarThread } from "./thread-sections"
 
 /**
  * Delegators on the client: a chat whose job is to hand work to the chats
  * under it (`SidebarChatRow.delegator`). The rules that are not drawing:
- * which of a project's delegators the new chat page sends to, which chats a
- * delegator's list holds, and how many of them want the user. React-free for
- * tests.
+ * which chats a delegator's list holds, and how many of them want the user.
+ * React-free for tests.
  */
-
-/**
- * A project's delegators, the one to reach for first at the head: the most
- * recently active. Archived ones are not offered: archiving a delegator is
- * putting it away.
- */
-export function projectDelegators(threads: readonly SidebarThread[], projectId: string | null): SidebarThread[] {
-  if (!projectId) return []
-  return threads
-    .filter((thread) => thread.projectId === projectId && Boolean(thread.row.delegator) && !thread.archived)
-    .sort((left, right) => right.lastActivityAt - left.lastActivityAt || left.chatId.localeCompare(right.chatId))
-}
-
-/** What this browser remembers of the delegate control, per project. */
-export interface DelegatePreference {
-  /** False once delegating was turned off here. Absent means never touched. */
-  on?: boolean
-  /** The delegator last sent to or picked. */
-  chatId?: string
-}
-
-/**
- * The delegator a message typed on the new chat page goes to, or null when it
- * starts an ordinary chat.
- *
- * Delegating is on whenever the project has a delegator, until it is turned
- * off for that project: someone who made a delegator made it to be the way
- * in, and a control that had to be switched on each time would be forgotten.
- * The one used last is the one used next, while it still exists; otherwise
- * the most recently active.
- *
- * `delegators` is `projectDelegators`' list, most recently active first.
- */
-export function resolveDelegateTarget(
-  delegators: readonly SidebarThread[],
-  preference: DelegatePreference | undefined,
-): SidebarThread | null {
-  if (delegators.length === 0 || preference?.on === false) return null
-  return delegators.find((thread) => thread.chatId === preference?.chatId) ?? delegators[0]!
-}
 
 /**
  * The chats a delegator's list holds: the ones directly under it, archived
@@ -58,7 +17,7 @@ export function resolveDelegateTarget(
  * and reporting on. A chat one of those started for itself reports to that
  * chat, which answers for it; listing it here would put work in front of the
  * user that the delegator never mentions. It is one step away, in its
- * parent's Tasks and in the graph.
+ * parent's Tasks.
  */
 export function delegatedThreads(threads: readonly SidebarThread[], delegatorChatId: string): SidebarThread[] {
   return threads.filter((thread) => thread.row.parentChatId === delegatorChatId)
@@ -66,17 +25,13 @@ export function delegatedThreads(threads: readonly SidebarThread[], delegatorCha
 
 /**
  * Whether a chat under a delegator wants the user: it is waiting on an
- * answer, or it has come to rest with something unread.
- *
- * A channel row's rule (`ChannelList`) without its exception for sub-chats.
- * Elsewhere a sub-chat's unread mark is its parent's business, which is why
- * it makes no sound and adds to no count. This list is made of sub-chats,
- * and the mark is what its rows show, so here it counts: the number is the
- * rows in the list with a mark on them. A chat that finishes therefore stays
- * counted until it is opened. The iOS app counts the same way.
+ * answer, or it has come to rest with something unread. A channel row's rule
+ * (`ChannelList`). Most chats here are never unread: the delegator reports
+ * what they did (`tracksUnread` on the server). An adopted chat still listed
+ * in the sidebar is the user's own, and can be. The iOS app counts the same way.
  */
 export function delegatedChatWantsUser(row: Pick<SidebarChatRow, "status" | "unread">): boolean {
-  return row.status === "waiting_for_user" || (row.unread && !isWorkingStatus(row.status))
+  return row.status === "waiting_for_user" || isUnreadForUser(row)
 }
 
 /** How many of the chats under a delegator want the user. Archived ones are put away, and not counted. */
@@ -91,7 +46,28 @@ export function delegatedAttentionCount(
   return count
 }
 
-/** What a new, still unnamed delegator is called in the control: the server's "New Chat" would read as no delegator at all. */
-export function delegatorDisplayTitle(title: string): string {
-  return title.trim() === "" || title === "New Chat" ? "New delegator" : title
+/** A delegator that has not been named: the server calls every chat "New Chat" until its first message does. */
+export function isUnnamedDelegator(title: string): boolean {
+  return title.trim() === "" || title === "New Chat"
+}
+
+/**
+ * What heads a delegator's list of chats: its name, which is the whole
+ * header. An unnamed one is "Delegator", as on iOS: "New Chat" over a list
+ * of chats would read as the list's own name. Also for a list whose
+ * delegator the sidebar cannot name yet.
+ */
+export function delegatedListTitle(title: string | undefined): string {
+  return title === undefined || isUnnamedDelegator(title) ? "Delegator" : title
+}
+
+/**
+ * What the chat menu's role switch says on this chat, or null where it is
+ * not offered: a chat on a provider without the Kanna tools cannot start
+ * delegating, though one that already is can still stop. The command palette
+ * offers the same item.
+ */
+export function delegatorToggleTitle(row: Pick<SidebarChatRow, "delegator" | "provider">): string | null {
+  if (row.delegator) return "Work Here Directly"
+  return providerHasKannaTools(row.provider) ? "Make Delegator" : null
 }

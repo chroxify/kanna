@@ -270,3 +270,34 @@ describe("ThreadRowContent detail label", () => {
     expect(html).toContain("3")
   })
 })
+
+describe("ThreadRowContent and delegators", () => {
+  const iconUrl = "/api/project-icons/0123456789abcdef-0123456789ab.png"
+
+  // With Delegator mode most chats are delegators, so a row does not say it.
+  test("a delegator's row is drawn as any chat's: no compass, its harness or project icon", () => {
+    const plain = renderRow({ thread: thread({ delegator: true }), showStatus: true, detailLabel: "4h" })
+    expect(plain).not.toContain("lucide-compass")
+    expect(plain).toBe(renderRow({ thread: thread(), showStatus: true, detailLabel: "4h" }))
+
+    const withProjectIcon = renderRow({
+      thread: { ...thread({ delegator: true }), projectIconUrl: iconUrl },
+      showProjectIcon: true,
+      detailLabel: null,
+    })
+    expect(withProjectIcon).toContain(`src="${iconUrl}"`)
+    expect(withProjectIcon).not.toContain("lucide-compass")
+  })
+
+  test("a status mark or the draft pencil takes the slot, with no compass anywhere", () => {
+    for (const hoverActions of [undefined, <button key="a">Archive</button>]) {
+      const running = renderRow({ thread: thread({ delegator: true, status: "running" }), showStatus: true, detailLabel: "4h", hoverActions })
+      expect(running).toContain("animate-spin")
+      expect(running).not.toContain("lucide-compass")
+
+      const drafted = renderRow({ thread: thread({ delegator: true }), showStatus: true, hasDraft: true, detailLabel: "4h", hoverActions })
+      expect(drafted).toContain("lucide-pencil-line")
+      expect(drafted).not.toContain("lucide-compass")
+    }
+  })
+})

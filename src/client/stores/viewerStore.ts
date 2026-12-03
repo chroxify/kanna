@@ -41,17 +41,11 @@ export type ViewerItem =
    * page is on refers to (see `lib/chat-open`). `back` is the chats that lead back from
    * it, oldest first, when it was reached by a click inside the previewer.
    *
-   * `graph` is set on a chat opened from the graph (below): the chat the
-   * graph was opened for. It is the start of that chat's trail, so Back from
-   * it, or from the first chat on `back`, returns to the graph. `delegated`
-   * is the same for a chat picked from a delegator's list: the delegator.
+   * `delegated` is set on a chat picked from a delegator's pane: the
+   * delegator. It is the start of that chat's trail, so Back from it, or
+   * from the first chat on `back`, returns to the pane.
    */
-  | { kind: "chat"; chatId: string; back?: string[]; graph?: string; delegated?: string }
-  /**
-   * The tree of sub-chats `chatId` is in, drawn from its root (see
-   * `app/ChatGraph`). Selecting a chat in it puts that chat in its place.
-   */
-  | { kind: "graph"; chatId: string }
+  | { kind: "chat"; chatId: string; back?: string[]; delegated?: string }
   /**
    * The chats under the delegator `chatId`, as a list to pick from. On a
    * delegator's page this is the pane's floor (see `lib/viewer-levels`):
@@ -74,13 +68,13 @@ export function viewerWidthClass(item: ViewerItem): ViewerWidthClass {
 }
 
 /**
- * A chat, or what chats are picked from (the graph, a delegator's list): the
+ * A chat, or what chats are picked from (a delegator's pane): the
  * previewer's own subject, as against a file or image opened over it. They
- * share a width, so the pane holds still while a graph or a list turns into
- * the chat picked from it.
+ * share a width, so the pane holds still while the delegator's pane turns
+ * into the chat picked from it.
  */
-export function isChatTrailItem(item: ViewerItem): item is Extract<ViewerItem, { kind: "chat" | "graph" | "delegated" }> {
-  return item.kind === "chat" || item.kind === "graph" || item.kind === "delegated"
+export function isChatTrailItem(item: ViewerItem): item is Extract<ViewerItem, { kind: "chat" | "delegated" }> {
+  return item.kind === "chat" || item.kind === "delegated"
 }
 
 /** The pane's floor on a delegator's page: that delegator's list. */
@@ -129,14 +123,18 @@ interface ViewerState {
   floor: ViewerFloor | null
   setChat: (chatId: string | null) => void
   /**
-   * Called by the page, after `setChat`. `openByDefault` puts the floor in
-   * an empty pane: a delegator's list is there the first time its page is
-   * opened. After that the pane is as it was left, open or shut, like any
-   * chat's (the page remembers which, and passes false).
+   * Called by the page, after `setChat`. It leaves the pane as it was, open
+   * or shut, like any chat's: the navbar's button puts the floor in it.
    */
-  setFloor: (floor: ViewerFloor | null, options?: { openByDefault?: boolean }) => void
+  setFloor: (floor: ViewerFloor | null) => void
   /** `expanded` opens it over the chat whatever the pane was, and only for as long as it is open. */
   open: (item: ViewerItem, options?: { expanded?: boolean }) => void
+  /**
+   * Shows `item` in place of what is open, the pane exactly as it is
+   * (expanded, its way back): a step through the chat's attachments. It
+   * lands at once, like a key's change, since a step is made again and again.
+   */
+  replace: (item: ViewerItem) => void
   /**
    * The Close button and Escape. Shuts the pane, or goes back to the chat
    * that what is open was opened over. On a page with a floor it is Escape
@@ -156,7 +154,7 @@ interface ViewerState {
   stepBack: () => void
   setScrolledDiffPath: (path: string | null) => void
   toggleExpanded: () => void
-  /** The width you dragged the pane to, kept for this chat. */
+  /** The width you dragged the pane to: kept for every chat (`viewerWidthPx`). */
   setWidth: (widthPx: number) => void
   /** Called by a previewer that can show a chat, for as long as it is mounted. */
   registerChatPreviewHost: () => () => void
@@ -197,14 +195,11 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
   liveChatId: null,
   changedByKey: false,
   floor: null,
-  setFloor: (floor, options) => {
+  setFloor: (floor) => {
     const { chatKey } = get()
     if (get().floor?.chatId !== floor?.chatId) set({ floor })
     const current = currentViewer(chatKey)
-    if (floor) {
-      if (!current && options?.openByDefault) useRightSidebarStore.getState().setChatViewer(chatKey, { item: floor, expanded: false })
-      return
-    }
+    if (floor) return
     // A list left in the pane with no floor under it: the window went to a
     // phone's width, where the list is opened on request, or the page loaded
     // there. It was only ever there as the floor.
@@ -223,23 +218,25 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
     const current = currentViewer(chatKey)
     // The pane's own setting, under an item that opened expanded.
     const expanded = current ? current.expandedBefore ?? current.expanded : false
-    // An open pane keeps the width it was dragged to, whatever opens in it.
     // Something else opened over a chat preview keeps the way back to it,
     // through any number of files and images after it. Another chat doesn't:
     // that is the previewer moving on.
     const returnTo = isChatTrailItem(item) || !current
       ? undefined
       : isChatTrailItem(current.item)
-        ? { item: current.item, ...(current.widthPx !== undefined ? { widthPx: current.widthPx } : {}) }
+        ? { item: current.item }
         : current.returnTo
     useRightSidebarStore.getState().setChatViewer(chatKey, {
       item,
       expanded: options?.expanded || expanded,
       ...(options?.expanded && !expanded ? { expandedBefore: false } : {}),
-      ...(current?.widthPx !== undefined ? { widthPx: current.widthPx } : {}),
       ...(returnTo ? { returnTo } : {}),
     })
     set((state) => ({ openCount: state.openCount + 1, changedByKey: isKeyboardInitiated() }))
+  },
+  replace: (item) => {
+    updateViewer(get().chatKey, (viewer) => ({ ...viewer, item }))
+    set({ changedByKey: true })
   },
   close: () => {
     const { chatKey, floor } = get()
@@ -253,11 +250,9 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
       useRightSidebarStore.getState().setChatViewer(chatKey, null)
       return
     }
-    const { item, widthPx } = current.returnTo
     useRightSidebarStore.getState().setChatViewer(chatKey, {
-      item,
+      item: current.returnTo.item,
       expanded: current.expandedBefore ?? current.expanded,
-      ...(widthPx !== undefined ? { widthPx } : {}),
     })
   },
   closeAll: () => {
@@ -284,7 +279,6 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
     useRightSidebarStore.getState().setChatViewer(chatKey, {
       item: below.item,
       expanded: current.expandedBefore ?? current.expanded,
-      ...(below.widthPx !== undefined ? { widthPx: below.widthPx } : {}),
     })
     // A chat gone back to is opened again, as far as anything keyed on opens can tell.
     set((state) => ({ openCount: state.openCount + 1, changedByKey: isKeyboardInitiated() }))
@@ -295,9 +289,7 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
       : { ...viewer, reviewPath: path ?? undefined }
   )),
   toggleExpanded: () => updateViewer(get().chatKey, ({ expandedBefore: _, ...viewer }) => ({ ...viewer, expanded: !viewer.expanded })),
-  setWidth: (widthPx) => updateViewer(get().chatKey, (viewer) => (
-    viewer.widthPx === widthPx ? viewer : { ...viewer, widthPx }
-  )),
+  setWidth: (widthPx) => useRightSidebarStore.getState().setViewerWidth(widthPx),
   registerChatPreviewHost: () => {
     set((state) => ({ chatPreviewHosts: state.chatPreviewHosts + 1 }))
     return () => set((state) => ({ chatPreviewHosts: Math.max(0, state.chatPreviewHosts - 1) }))
